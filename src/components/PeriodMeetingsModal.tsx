@@ -24,7 +24,7 @@ export function PeriodMeetingsModal({ open, onClose, extras = false }: { open: b
     <Modal open={open} title="Meetings counted in each grading period" onClose={onClose} wide>
       <p className="text-sm text-muted">
         The attendance and recitation sheets keep every week of the semester, and they use the same meetings.
-        Check a week or a meeting here and both sheets follow it. A meeting counts in one period.
+        Check a week or a meeting here and both sheets follow it. A meeting counts in one period. A meeting marked not held stays on both sheets and is left out of the grade.
       </p>
       {extras ? (
         <p className="mt-2 text-sm text-muted">
@@ -60,6 +60,7 @@ export function PeriodMeetingsModal({ open, onClose, extras = false }: { open: b
                       <div className="mt-1 grid gap-1 pl-6 sm:grid-cols-2">
                         {week.sessions.map((session) => {
                           const owner = session.grading_period_id && session.grading_period_id !== period.id ? periodName.get(session.grading_period_id) : '';
+                          const reason = state.cancellationReasons.find((item) => item.id === session.cancellation_reason_id);
                           const when = session.start_time && session.end_time ? `${session.start_time}–${session.end_time}` : 'Time not set';
                           return (
                             <label key={session.id} className="flex items-start gap-2 text-sm">
@@ -72,6 +73,7 @@ export function PeriodMeetingsModal({ open, onClose, extras = false }: { open: b
                               <span>
                                 {weekdayLabel(session.session_date)} · {when} · {session.hours}h
                                 {session.session_type === 'MAKE_UP' ? ' · Make-up' : ''}
+                                {reason ? ` · No class: ${reason.label}` : ''}
                                 {owner ? <span className="text-muted"> · Counted in {owner}</span> : null}
                               </span>
                             </label>

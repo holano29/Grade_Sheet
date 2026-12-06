@@ -323,6 +323,15 @@ function assignShares(pieces: BlendPiece[], shares: Map<string, number>, fixed: 
   }
 }
 
+export function isExcusedMark(mark: string): boolean {
+  const token = mark.trim().toUpperCase();
+  return token === 'X' || token === 'EX' || token === 'EXCUSED';
+}
+
+function leftOut(component: ComponentScore): boolean {
+  return component.raw === null && isExcusedMark(component.mark) && component.percentage === null && component.transmuted === null;
+}
+
 export function computeStudent(
   studentId: string,
   classId: string,
@@ -346,7 +355,7 @@ export function computeStudent(
     });
     const recorded = components
       .map((component, index) => ({ component, node: componentNodes[index] }))
-      .filter((pair): pair is { component: ComponentScore; node: GradeNode } => pair.node !== undefined && (pair.component.raw !== null || Boolean(pair.component.mark)));
+      .filter((pair): pair is { component: ComponentScore; node: GradeNode } => pair.node !== undefined && !leftOut(pair.component) && (pair.component.raw !== null || Boolean(pair.component.mark)));
 
     let percentage: number | null = null;
     let transmuted: number | null = null;
@@ -674,16 +683,19 @@ export interface AttendanceTally {
 
 export function tallyAttendance(
   records: Pick<AttendanceRecord, 'session_id' | 'status'>[],
-  sessions: Pick<ClassSession, 'id' | 'hours'>[],
+  sessions: (Pick<ClassSession, 'id' | 'hours'> & { cancellation_reason_id?: string | null })[],
   legends: AttendanceLegend[],
 ): AttendanceTally {
   const counts: Record<string, number> = {};
   let earned = 0;
   let possible = 0;
-  let excusedOnly = records.length > 0;
+  let held = 0;
+  let excusedOnly = true;
   for (const record of records) {
-    counts[record.status] = (counts[record.status] ?? 0) + 1;
     const session = sessions.find((item) => item.id === record.session_id);
+    if (session?.cancellation_reason_id) continue;
+    held += 1;
+    counts[record.status] = (counts[record.status] ?? 0) + 1;
     const credit = meetingCredit(session?.hours ?? 1, findLegend(record.status, legends));
     if (!credit) continue;
     if (credit.possible === 0) continue;
@@ -691,7 +703,7 @@ export function tallyAttendance(
     earned += credit.earned;
     possible += credit.possible;
   }
-  if (records.length === 0) return { counts, earned: 0, possible: 0, percent: null };
+  if (held === 0) return { counts, earned: 0, possible: 0, percent: null };
   if (excusedOnly) return { counts, earned: 0, possible: 0, percent: 100 };
   if (possible === 0) return { counts, earned: 0, possible: 0, percent: null };
   return { counts, earned: round2(earned), possible: round2(possible), percent: round2((earned / possible) * 100) };
@@ -707,7 +719,7 @@ export function attendanceBucket(status: string, hours: number, legends: Attenda
 
 export function attendanceRaw(
   records: Pick<AttendanceRecord, 'session_id' | 'status'>[],
-  sessions: Pick<ClassSession, 'id' | 'hours'>[],
+  sessions: (Pick<ClassSession, 'id' | 'hours'> & { cancellation_reason_id?: string | null })[],
   legends: AttendanceLegend[],
   maxScore: number,
 ): number | null {
@@ -736,7 +748,7 @@ export function syncDerivedScores(
   attendance: AttendanceRecord[],
   recitation: RecitationRecord[],
   scores: StudentScore[],
-  sessions: Pick<ClassSession, 'id' | 'hours' | 'grading_period_id'>[] = [],
+  sessions: (Pick<ClassSession, 'id' | 'hours' | 'grading_period_id'> & { cancellation_reason_id?: string | null })[] = [],
   legends: AttendanceLegend[] = [],
   extraColumns: Pick<RecitationColumn, 'id' | 'grading_period_id'>[] = [],
   extraPoints: RecitationExtraPoint[] = [],
@@ -753,14 +765,14 @@ export function syncDerivedScores(
     const marks = attendance.filter((record) => record.student_id === student.id);
     const talks = recitation.filter((record) => record.student_id === student.id);
     for (const node of attendanceNodes) {
-      const counted = sessionsForPeriod(sessions, componentPeriodId(node, nodes));
+      const counted = sessionsForPeriod(sessions, componentPeriodId(node, nodes)).filter((session) => !session.cancellation_reason_id);
       const countedIds = new Set(counted.map((session) => session.id));
       const raw = attendanceRaw(marks.filter((record) => countedIds.has(record.session_id)), counted, legends, node.max_score);
       if (raw !== null) next.push({ student_id: student.id, node_id: node.id, raw_score: raw, raw_mark: '' });
     }
     for (const node of recitationNodes) {
       const periodId = componentPeriodId(node, nodes);
-      const counted = sessionsForPeriod(sessions, periodId);
+      const counted = sessionsForPeriod(sessions, periodId).filter((session) => !session.cancellation_reason_id);
       const countedIds = new Set(counted.map((session) => session.id));
       const columnIds = new Set((periodId ? extraColumns.filter((column) => column.grading_period_id === periodId) : extraColumns).map((column) => column.id));
       const periodTalks = talks.filter((record) => countedIds.has(record.session_id));

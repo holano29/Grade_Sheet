@@ -8,6 +8,7 @@ import type {
   AttendanceRecord,
   AttendanceStatus,
   AttendanceLegend,
+  CancellationReason,
   ClassBundle,
   ClassRecord,
   ClassSession,
@@ -25,6 +26,7 @@ import type {
   RosterEntry,
   Signatory,
   Student,
+  StudentNote,
   StudentScore,
   TransmutationGroup,
   TransmutationRange,
@@ -36,10 +38,16 @@ import { DEFAULT_TEMPLATE, seedIfEmpty } from './seeds';
 
 export type SqlParam = string | number | null;
 
+interface SqlStatement {
+  sql: string;
+  params?: SqlParam[];
+}
+
 interface Adapter {
   tx: number;
   exec(sql: string): Promise<void>;
   run(sql: string, params?: SqlParam[]): Promise<void>;
+  runMany(statements: SqlStatement[]): Promise<void>;
   select<T>(sql: string, params?: SqlParam[]): Promise<T[]>;
   persist(): Promise<void>;
 }
@@ -107,16 +115,11 @@ function pushStatement(statements: string[], raw: string) {
   statements.push(statement);
 }
 
-function toDollar(sql: string): string {
-  let index = 0;
-  return sql.replace(/\?/g, () => {
-    index += 1;
-    return `$${index}`;
-  });
-}
-
 class BrowserAdapter implements Adapter {
   tx = 0;
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private idleHandle: number | null = null;
+  private saving: Promise<void> = Promise.resolve();
 
   constructor(
     private raw: {
@@ -132,14 +135,46 @@ class BrowserAdapter implements Adapter {
     private save: (bytes: Uint8Array) => Promise<void>,
   ) {}
 
+  private apply(sql: string, params?: SqlParam[]) {
+    if (params?.length) this.raw.run(sql, params);
+    else this.raw.run(sql);
+  }
+
   async exec(sql: string) {
-    for (const statement of splitSql(sql)) this.raw.run(statement);
-    if (this.tx === 0) await this.persist();
+    await this.runMany(splitSql(sql).map((statement) => ({ sql: statement })));
   }
 
   async run(sql: string, params: SqlParam[] = []) {
-    if (params.length) this.raw.run(sql, params);
-    else this.raw.run(sql);
+    this.apply(sql, params);
+    if (this.tx === 0) await this.persist();
+  }
+
+  async runMany(statements: SqlStatement[]) {
+    if (!statements.length) return;
+    const nested = this.tx > 0;
+    if (!nested) this.tx += 1;
+    try {
+      if (!nested) this.apply('BEGIN');
+      for (let index = 0; index < statements.length; index += 1) {
+        const statement = statements[index];
+        this.apply(statement.sql, statement.params);
+        if (!nested && statements.length > 48 && index > 0 && index % 24 === 0) {
+          await new Promise<void>((resolve) => { setTimeout(resolve, 0); });
+        }
+      }
+      if (!nested) this.apply('COMMIT');
+    } catch (error) {
+      if (!nested) {
+        try {
+          this.apply('ROLLBACK');
+        } catch {
+          /* The transaction may already be closed. */
+        }
+      }
+      throw error;
+    } finally {
+      if (!nested) this.tx -= 1;
+    }
     if (this.tx === 0) await this.persist();
   }
 
@@ -155,31 +190,60 @@ class BrowserAdapter implements Adapter {
     }
   }
 
+  private cancelPersist() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (this.idleHandle !== null && typeof window.cancelIdleCallback === 'function') {
+      window.cancelIdleCallback(this.idleHandle);
+      this.idleHandle = null;
+    }
+  }
+
   async persist() {
     if (this.tx > 0) return;
-    const exported = this.raw.export();
-    await this.save(new Uint8Array(exported));
+    this.cancelPersist();
+    const run = () => {
+      this.saveTimer = null;
+      this.idleHandle = null;
+      this.saving = this.save(new Uint8Array(this.raw.export()));
+    };
+    if (typeof window.requestIdleCallback === 'function') this.idleHandle = window.requestIdleCallback(run, { timeout: 800 });
+    else this.saveTimer = setTimeout(run, 300);
+  }
+
+  async flush() {
+    if (this.tx > 0) return;
+    const pending = this.saveTimer !== null || this.idleHandle !== null;
+    this.cancelPersist();
+    if (pending) this.saving = this.save(new Uint8Array(this.raw.export()));
+    await this.saving;
   }
 }
 
 class TauriAdapter implements Adapter {
   tx = 0;
 
-  constructor(private db: {
-    execute: (sql: string, params?: SqlParam[]) => Promise<unknown>;
-    select: <T>(sql: string, params?: SqlParam[]) => Promise<T[]>;
-  }) {}
-
   async exec(sql: string) {
-    for (const statement of splitSql(sql)) await this.db.execute(toDollar(statement));
+    await this.runMany(splitSql(sql).map((statement) => ({ sql: statement })));
   }
 
   async run(sql: string, params: SqlParam[] = []) {
-    await this.db.execute(toDollar(sql), params);
+    await this.runMany([{ sql, params }]);
   }
 
-  select<T>(sql: string, params: SqlParam[] = []): Promise<T[]> {
-    return this.db.select<T>(toDollar(sql), params);
+  async runMany(statements: SqlStatement[]) {
+    if (!statements.length) return;
+    const { invoke } = await import('@tauri-apps/api/core');
+    await invoke('grade_db_batch', {
+      statements: statements.map((statement) => ({ sql: statement.sql, params: statement.params ?? [] })),
+    });
+  }
+
+  async select<T>(sql: string, params: SqlParam[] = []): Promise<T[]> {
+    const { invoke } = await import('@tauri-apps/api/core');
+    return invoke<T[]>('grade_db_query', { sql, params });
   }
 
   async persist() {
@@ -230,13 +294,17 @@ async function openBrowser(): Promise<Adapter> {
   const saved = await idbGet();
   const raw = saved ? new SQL.Database(saved) : new SQL.Database();
   raw.run('PRAGMA foreign_keys = ON');
-  return new BrowserAdapter(raw, idbSet);
+  const adapter = new BrowserAdapter(raw, idbSet);
+  const flush = () => { void adapter.flush(); };
+  window.addEventListener('pagehide', flush);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') flush();
+  });
+  return adapter;
 }
 
 async function openTauri(): Promise<Adapter> {
-  const mod = await import('@tauri-apps/plugin-sql');
-  const db = await mod.default.load('sqlite:grade-sheet.db');
-  return new TauriAdapter(db);
+  return new TauriAdapter();
 }
 
 export function run(sql: string, params: SqlParam[] = []): Promise<void> {
@@ -249,6 +317,13 @@ export function select<T>(sql: string, params: SqlParam[] = []): Promise<T[]> {
 
 async function exec(sql: string): Promise<void> {
   await gate(async () => (await getAdapter()).exec(sql));
+}
+
+export function writeBatch(statements: SqlStatement[]): Promise<void> {
+  if (!statements.length) return Promise.resolve();
+  return gate(async () => {
+    await (await getAdapter()).runMany(statements);
+  });
 }
 
 export function transaction<T>(task: () => Promise<T>): Promise<T> {
@@ -295,14 +370,39 @@ async function migrateAttendanceModel(): Promise<void> {
   await ensureColumn('academic_years', 'archived', 'ALTER TABLE academic_years ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
   await ensureColumn('classes', 'archived', 'ALTER TABLE classes ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
   await ensureColumn('class_sessions', 'grading_period_id', 'ALTER TABLE class_sessions ADD COLUMN grading_period_id TEXT');
+  await ensureColumn('class_sessions', 'cancellation_reason_id', 'ALTER TABLE class_sessions ADD COLUMN cancellation_reason_id TEXT');
+  await ensureColumn('class_sessions', 'pinned', 'ALTER TABLE class_sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+  await run(`CREATE TABLE IF NOT EXISTS student_notes (
+    class_id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    body TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (class_id, student_id),
+    FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE,
+    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+  )`);
+  await run(`CREATE TABLE IF NOT EXISTS cancellation_reasons (
+    id TEXT PRIMARY KEY,
+    class_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
+  )`);
+  await run(`CREATE TABLE IF NOT EXISTS session_omissions (
+    class_id TEXT NOT NULL,
+    session_date TEXT NOT NULL,
+    PRIMARY KEY (class_id, session_date),
+    FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
+  )`);
   await run(`CREATE TABLE IF NOT EXISTS recitation_columns (
     id TEXT PRIMARY KEY,
     class_id TEXT NOT NULL,
     title TEXT NOT NULL,
     grading_period_id TEXT,
     order_index INTEGER NOT NULL DEFAULT 0,
+    is_locked INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
   )`);
+  await ensureColumn('recitation_columns', 'is_locked', 'ALTER TABLE recitation_columns ADD COLUMN is_locked INTEGER NOT NULL DEFAULT 0');
   await run(`CREATE TABLE IF NOT EXISTS recitation_extra_points (
     column_id TEXT NOT NULL,
     student_id TEXT NOT NULL,
@@ -499,6 +599,21 @@ function mapSession(row: Record<string, unknown>): ClassSession {
     room: text(row.room),
     hours: roleHours > 0 ? roleHours : 1,
     grading_period_id: maybe(row.grading_period_id),
+    cancellation_reason_id: maybe(row.cancellation_reason_id),
+    pinned: flag(row.pinned),
+  };
+}
+
+function mapStudentNote(row: Record<string, unknown>): StudentNote {
+  return { class_id: text(row.class_id), student_id: text(row.student_id), body: text(row.body) };
+}
+
+function mapCancellationReason(row: Record<string, unknown>): CancellationReason {
+  return {
+    id: text(row.id),
+    class_id: text(row.class_id),
+    label: text(row.label),
+    sort_order: num(row.sort_order),
   };
 }
 
@@ -509,6 +624,7 @@ function mapRecitationColumn(row: Record<string, unknown>): RecitationColumn {
     title: text(row.title),
     grading_period_id: maybe(row.grading_period_id),
     order_index: num(row.order_index),
+    is_locked: flag(row.is_locked),
   };
 }
 
@@ -723,6 +839,8 @@ export async function loadClassBundle(classId: string): Promise<ClassBundle | nu
     recitationLocks: lockRows.filter((row) => text(row.kind) === 'recitation').map((row) => ({ session_id: text(row.record_id), student_id: text(row.student_id) })),
     extraLocks: lockRows.filter((row) => text(row.kind) === 'extra').map((row) => ({ column_id: text(row.record_id), student_id: text(row.student_id) })),
     legends: legendRows.map(mapLegend),
+    cancellationReasons: (await rows('SELECT * FROM cancellation_reasons WHERE class_id = ? ORDER BY sort_order, label', [classId])).map(mapCancellationReason),
+    studentNotes: (await rows('SELECT class_id, student_id, body FROM student_notes WHERE class_id = ?', [classId])).map(mapStudentNote),
   };
 }
 
@@ -757,8 +875,9 @@ async function insertNode(node: GradeNode): Promise<void> {
 async function insertSession(session: ClassSession): Promise<void> {
   await run(
     `INSERT INTO class_sessions (
-      id, class_id, session_date, session_type, topic_note, is_locked, start_time, end_time, room, hours, grading_period_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, class_id, session_date, session_type, topic_note, is_locked, start_time, end_time, room, hours, grading_period_id,
+      cancellation_reason_id, pinned
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       session.id,
       session.class_id,
@@ -771,6 +890,8 @@ async function insertSession(session: ClassSession): Promise<void> {
       session.room || '',
       session.hours > 0 ? session.hours : 1,
       session.grading_period_id ?? null,
+      session.cancellation_reason_id ?? null,
+      session.pinned ? 1 : 0,
     ],
   );
 }
@@ -802,7 +923,22 @@ async function ensureClassSetup(classId: string): Promise<ClassRecord | null> {
   if (!legends.length) {
     for (const legend of defaultLegends(classId, maxMeetingHours(cls.slots))) await insertLegend(legend);
   }
+  await ensureCancellationReasons(classId);
   return cls;
+}
+
+async function ensureCancellationReasons(classId: string): Promise<void> {
+  const existing = await rows('SELECT id FROM cancellation_reasons WHERE class_id = ? LIMIT 1', [classId]);
+  if (existing.length) return;
+  const labels = ['Holiday', 'Suspension of classes', 'School activity', 'Instructor unavailable'];
+  for (let index = 0; index < labels.length; index += 1) {
+    await run('INSERT INTO cancellation_reasons (id, class_id, label, sort_order) VALUES (?, ?, ?, ?)', [
+      uid(),
+      classId,
+      labels[index],
+      index,
+    ]);
+  }
 }
 
 export async function healSessions(classId: string): Promise<void> {
@@ -817,12 +953,17 @@ export async function healSessions(classId: string): Promise<void> {
     [classId, classId],
   );
   const used = new Set(usedRows.map((row) => text(row.session_id)));
+  const omitted = new Set((await rows('SELECT session_date FROM session_omissions WHERE class_id = ?', [classId])).map((row) => text(row.session_date)));
   const keepDates = new Set<string>();
   const deletions: string[] = [];
   const makeups: string[] = [];
   const timingUpdates: { id: string; start_time: string; end_time: string; room: string; hours: number }[] = [];
   for (const session of sessions) {
     if (session.session_type !== 'REGULAR') continue;
+    if (session.pinned) {
+      if (dateSet.has(session.session_date)) keepDates.add(session.session_date);
+      continue;
+    }
     if (!dateSet.has(session.session_date)) {
       if (used.has(session.id)) makeups.push(session.id);
       else deletions.push(session.id);
@@ -834,7 +975,7 @@ export async function healSessions(classId: string): Promise<void> {
       timingUpdates.push({ id: session.id, ...timing });
     }
   }
-  const additions = dates.filter((date) => !keepDates.has(date));
+  const additions = dates.filter((date) => !keepDates.has(date) && !omitted.has(date));
   if (!deletions.length && !makeups.length && !additions.length && !timingUpdates.length) return;
   await transaction(async () => {
     for (const id of deletions) await run('DELETE FROM class_sessions WHERE id = ?', [id]);
@@ -858,6 +999,8 @@ export async function healSessions(classId: string): Promise<void> {
         session_type: 'REGULAR',
         topic_note: '',
         is_locked: false,
+        pinned: false,
+        cancellation_reason_id: null,
         grading_period_id: periodsReady ? await periodForNewMeeting(classId, text(readyRow[0]?.start_date), date) : null,
         ...slotTiming(slotForDate(cls.slots, date)),
       });
@@ -882,21 +1025,24 @@ export async function refreshDerived(classId: string): Promise<void> {
   await replaceDerivedScores(bundle.nodes, scores);
 }
 
-export async function replaceDerivedScores(nodes: GradeNode[], scores: StudentScore[]): Promise<void> {
+export function derivedScoreStatements(nodes: GradeNode[], scores: StudentScore[]): SqlStatement[] {
   const ids = nodes
     .filter((node) => node.component_subtype === 'ATTENDANCE' || node.component_subtype === 'RECITATION')
     .map((node) => node.id);
-  if (!ids.length) return;
+  if (!ids.length) return [];
   const derived = scores.filter((score) => ids.includes(score.node_id) && score.raw_score !== null);
-  await transaction(async () => {
-    for (const id of ids) await run('DELETE FROM student_scores WHERE node_id = ?', [id]);
-    for (const score of derived) {
-      await run(
-        'INSERT INTO student_scores (student_id, node_id, raw_score, updated_at) VALUES (?, ?, ?, ?)',
-        [score.student_id, score.node_id, score.raw_score, new Date().toISOString()],
-      );
-    }
-  });
+  const stamp = new Date().toISOString();
+  return [
+    ...ids.map((id) => ({ sql: 'DELETE FROM student_scores WHERE node_id = ?', params: [id] })),
+    ...derived.map((score) => ({
+      sql: 'INSERT INTO student_scores (student_id, node_id, raw_score, updated_at) VALUES (?, ?, ?, ?)',
+      params: [score.student_id, score.node_id, score.raw_score, stamp],
+    })),
+  ];
+}
+
+export async function replaceDerivedScores(nodes: GradeNode[], scores: StudentScore[]): Promise<void> {
+  await writeBatch(derivedScoreStatements(nodes, scores));
 }
 
 export async function createYear(name: string): Promise<AcademicYear> {
@@ -1057,6 +1203,8 @@ export async function createClass(input: NewClassInput, tableId: string | null):
         session_type: 'REGULAR',
         topic_note: '',
         is_locked: false,
+        pinned: false,
+        cancellation_reason_id: null,
         grading_period_id: null,
         ...slotTiming(slotForDate(slots, date)),
       });
@@ -1233,10 +1381,26 @@ async function purgeClass(id: string): Promise<void> {
   await run('DELETE FROM student_scores WHERE node_id IN (SELECT id FROM grade_nodes WHERE class_id = ?)', [id]);
   await run('DELETE FROM grade_nodes WHERE class_id = ? AND parent_id IS NOT NULL', [id]);
   await run('DELETE FROM grade_nodes WHERE class_id = ?', [id]);
+  await run('DELETE FROM student_notes WHERE class_id = ?', [id]);
+  await run('DELETE FROM cancellation_reasons WHERE class_id = ?', [id]);
+  await run('DELETE FROM session_omissions WHERE class_id = ?', [id]);
   await run('DELETE FROM attendance_legends WHERE class_id = ?', [id]);
   await run('DELETE FROM grading_periods WHERE class_id = ?', [id]);
   await run('DELETE FROM class_enrollments WHERE class_id = ?', [id]);
   await run('DELETE FROM classes WHERE id = ?', [id]);
+}
+
+export async function saveStudentNote(classId: string, studentId: string, body: string): Promise<void> {
+  const trimmed = body.trim();
+  if (!trimmed) {
+    await run('DELETE FROM student_notes WHERE class_id = ? AND student_id = ?', [classId, studentId]);
+    return;
+  }
+  await run(
+    `INSERT INTO student_notes (class_id, student_id, body) VALUES (?, ?, ?)
+     ON CONFLICT(class_id, student_id) DO UPDATE SET body = excluded.body`,
+    [classId, studentId, trimmed],
+  );
 }
 
 export async function deleteClass(id: string): Promise<void> {
@@ -1571,8 +1735,8 @@ export async function writeRecitation(sessionId: string, studentId: string, poin
 
 export async function insertRecitationColumn(column: RecitationColumn): Promise<void> {
   await run(
-    'INSERT INTO recitation_columns (id, class_id, title, grading_period_id, order_index) VALUES (?, ?, ?, ?, ?)',
-    [column.id, column.class_id, column.title, column.grading_period_id, column.order_index],
+    'INSERT INTO recitation_columns (id, class_id, title, grading_period_id, order_index, is_locked) VALUES (?, ?, ?, ?, ?, ?)',
+    [column.id, column.class_id, column.title, column.grading_period_id, column.order_index, column.is_locked ? 1 : 0],
   );
 }
 
@@ -1615,6 +1779,52 @@ export async function addSession(session: ClassSession): Promise<void> {
 export async function deleteSession(id: string): Promise<void> {
   await run('DELETE FROM record_locks WHERE record_id = ? AND kind IN (?, ?)', [id, 'attendance', 'recitation']);
   await run('DELETE FROM class_sessions WHERE id = ?', [id]);
+}
+
+export async function addSessions(list: ClassSession[]): Promise<void> {
+  await transaction(async () => {
+    for (const session of list) await insertSession(session);
+  });
+}
+
+export async function deleteSessions(ids: string[]): Promise<void> {
+  await transaction(async () => {
+    for (const id of ids) {
+      await run('DELETE FROM record_locks WHERE record_id = ? AND kind IN (?, ?)', [id, 'attendance', 'recitation']);
+      await run('DELETE FROM class_sessions WHERE id = ?', [id]);
+    }
+  });
+}
+
+export async function omitClassDates(classId: string, dates: string[]): Promise<void> {
+  await transaction(async () => {
+    for (const date of dates) {
+      await run(
+        'INSERT INTO session_omissions (class_id, session_date) VALUES (?, ?) ON CONFLICT(class_id, session_date) DO NOTHING',
+        [classId, date],
+      );
+    }
+  });
+}
+
+export async function clearOmissions(classId: string, dates: string[]): Promise<void> {
+  await transaction(async () => {
+    for (const date of dates) await run('DELETE FROM session_omissions WHERE class_id = ? AND session_date = ?', [classId, date]);
+  });
+}
+
+export async function replaceCancellationReasons(classId: string, reasons: CancellationReason[]): Promise<void> {
+  await transaction(async () => {
+    await run('DELETE FROM cancellation_reasons WHERE class_id = ?', [classId]);
+    for (const reason of reasons) {
+      await run('INSERT INTO cancellation_reasons (id, class_id, label, sort_order) VALUES (?, ?, ?, ?)', [
+        reason.id,
+        classId,
+        reason.label,
+        reason.sort_order,
+      ]);
+    }
+  });
 }
 
 export async function setRecordLock(classId: string, kind: 'attendance' | 'recitation' | 'extra', recordId: string, studentId: string, locked: boolean): Promise<void> {
@@ -1852,6 +2062,9 @@ export interface BackupFile {
   recitationExtras?: RecitationExtraPoint[];
   recordLocks?: { class_id: string; kind: 'attendance' | 'recitation' | 'extra'; record_id: string; student_id: string }[];
   legends?: AttendanceLegend[];
+  cancellationReasons?: CancellationReason[];
+  sessionOmissions?: { class_id: string; session_date: string }[];
+  studentNotes?: StudentNote[];
   periods?: GradingPeriod[];
   componentGroups?: ComponentGroup[];
 }
@@ -1890,6 +2103,12 @@ export async function exportBackup(): Promise<BackupFile> {
     student_id: text(row.student_id),
   }));
   const legends = (await rows('SELECT * FROM attendance_legends ORDER BY sort_order')).map(mapLegend);
+  const cancellationReasons = (await rows('SELECT * FROM cancellation_reasons ORDER BY sort_order')).map(mapCancellationReason);
+  const studentNotes = (await rows('SELECT class_id, student_id, body FROM student_notes')).map(mapStudentNote);
+  const sessionOmissions = (await rows('SELECT class_id, session_date FROM session_omissions')).map((row) => ({
+    class_id: text(row.class_id),
+    session_date: text(row.session_date),
+  }));
   const periods = (await rows('SELECT * FROM grading_periods ORDER BY order_index')).map(mapPeriod);
   const componentGroups = (await rows('SELECT * FROM component_groups ORDER BY order_index')).map(mapComponentGroup);
   return {
@@ -1907,6 +2126,9 @@ export async function exportBackup(): Promise<BackupFile> {
     recitationExtras,
     recordLocks,
     legends,
+    cancellationReasons,
+    studentNotes,
+    sessionOmissions,
     periods,
     componentGroups,
   };
@@ -1918,6 +2140,9 @@ export async function importBackup(backup: BackupFile): Promise<void> {
   try {
     await transaction(async () => {
       for (const table of [
+        'student_notes',
+        'session_omissions',
+        'cancellation_reasons',
         'record_locks',
         'recitation_extra_points',
         'recitation_columns',
@@ -2096,6 +2321,23 @@ export async function importBackup(backup: BackupFile): Promise<void> {
       for (const node of backup.nodes.filter((item) => item.parent_id !== null)) await insertNode(node);
       for (const group of backup.componentGroups ?? []) await insertComponentGroup(group);
       for (const session of backup.sessions) await insertSession(session);
+      for (const note of backup.studentNotes ?? []) {
+        await run(
+          'INSERT INTO student_notes (class_id, student_id, body) VALUES (?, ?, ?)',
+          [note.class_id, note.student_id, note.body],
+        );
+      }
+      for (const reason of backup.cancellationReasons ?? []) {
+        await run('INSERT INTO cancellation_reasons (id, class_id, label, sort_order) VALUES (?, ?, ?, ?)', [
+          reason.id,
+          reason.class_id,
+          reason.label,
+          reason.sort_order,
+        ]);
+      }
+      for (const omission of backup.sessionOmissions ?? []) {
+        await run('INSERT INTO session_omissions (class_id, session_date) VALUES (?, ?)', [omission.class_id, omission.session_date]);
+      }
       for (const score of backup.scores) {
         if (score.raw_score === null && !score.raw_mark) continue;
         await run('INSERT INTO student_scores (student_id, node_id, raw_score, raw_mark, updated_at) VALUES (?, ?, ?, ?, ?)', [

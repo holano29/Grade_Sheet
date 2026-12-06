@@ -12,7 +12,14 @@ export function RosterPage() {
   const [first, setFirst] = useState('');
   const [middle, setMiddle] = useState('');
   const [openId, setOpenId] = useState<string | null>(null);
-  const roster = [...state.roster].sort((a, b) => studentLabel(a).localeCompare(studentLabel(b)));
+  const [query, setQuery] = useState('');
+  const roster = [...state.roster]
+    .filter((student) => {
+      const needle = query.trim().toLowerCase();
+      if (!needle) return true;
+      return studentLabel(student).toLowerCase().includes(needle) || student.student_number.toLowerCase().includes(needle);
+    })
+    .sort((a, b) => studentLabel(a).localeCompare(studentLabel(b)));
   if (openId) return <StudentDossier studentId={openId} onBack={() => setOpenId(null)} />;
 
   return (
@@ -56,6 +63,13 @@ export function RosterPage() {
         </label>
         <Button onClick={() => downloadTemplate()}>Download CSV template</Button>
       </div>
+      <input
+        className="h-10 w-full max-w-sm rounded-md border border-line bg-surface px-3 text-sm"
+        value={query}
+        placeholder="Find by name or student ID"
+        aria-label="Find a student"
+        onChange={(event) => setQuery(event.target.value)}
+      />
       <div className="overflow-hidden rounded-2xl border border-line bg-surface">
         <table className="w-full text-sm">
           <thead className="bg-band text-left">
@@ -81,7 +95,7 @@ export function RosterPage() {
                 </td>
               </tr>
             ))}
-            {!roster.length ? <tr><td className="px-3 py-6 text-muted" colSpan={4}>The roster is empty.</td></tr> : null}
+            {!roster.length ? <tr><td className="px-3 py-6 text-muted" colSpan={4}>{query.trim() ? 'No student matches that search.' : 'The roster is empty.'}</td></tr> : null}
           </tbody>
         </table>
       </div>

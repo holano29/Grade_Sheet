@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { meetingCredit } from '../../engine/gradeCalculator';
+import { meetingCredit, isExcusedMark } from '../../engine/gradeCalculator';
 import { parseScoreTable } from '../../lib/scoreClipboard';
 import type { AttendanceLegend, AttendanceStatus } from '../../types';
-import { focusNeighbor } from './DataGrid';
+import { focusNeighbor, keepFocus } from './DataGrid';
 
 export function NumberCell({
   value,
@@ -41,19 +41,34 @@ export function NumberCell({
       if (rounded !== value || mark) onCommit(rounded, '');
       return;
     }
+    if (isExcusedMark(trimmed)) {
+      if (value !== null || mark !== 'EX') onCommit(null, 'EX');
+      return;
+    }
     if (trimmed !== mark) onCommit(null, trimmed);
   }
 
   return (
     <input
       data-cell={`${row}:${col}`}
-      className={`cell-input ${over ? 'text-danger' : ''}`}
+      className={`cell-input ${over ? 'text-danger' : ''} ${isExcusedMark(mark) ? 'excused' : ''}`}
       inputMode="decimal"
-      readOnly={readOnly}
-      aria-label="Score"
+      disabled={readOnly}
+      aria-label={readOnly ? 'Locked score' : 'Score'}
       value={draft}
-      onChange={(event) => setDraft(event.target.value)}
-      onBlur={() => commit()}
+      onChange={(event) => { if (!readOnly) setDraft(event.target.value); }}
+      onFocus={(event) => {
+        const input = event.currentTarget;
+        requestAnimationFrame(() => { if (document.activeElement === input) input.select(); });
+      }}
+      onMouseDown={(event) => {
+        if (readOnly) {
+          event.preventDefault();
+          return;
+        }
+        keepFocus(event.currentTarget.dataset.cell ?? '');
+      }}
+      onBlur={(event) => { if (!readOnly) commit(event.currentTarget.value); }}
       onPaste={(event) => {
         if (readOnly || !onPasteBlock) return;
         const text = event.clipboardData.getData('text/plain');
@@ -73,10 +88,11 @@ export function NumberCell({
         event.clipboardData.setData('text/plain', onCopyBlock());
       }}
       onKeyDown={(event) => {
+        if (readOnly) return;
         if (!['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Enter', 'Tab'].includes(event.key)) return;
-        commit();
-        const moved = focusNeighbor(event.currentTarget, event.key, event.shiftKey);
-        if (moved) event.preventDefault();
+        event.preventDefault();
+        commit(event.currentTarget.value);
+        focusNeighbor(event.currentTarget, event.key, event.shiftKey);
       }}
     />
   );
@@ -100,9 +116,7 @@ export function StatusCell({
   row,
   col,
   readOnly,
-  recordLocked = false,
   onChange,
-  onToggleLock,
 }: {
   status: AttendanceStatus | null;
   legends: AttendanceLegend[];
@@ -110,9 +124,7 @@ export function StatusCell({
   row: number;
   col: number;
   readOnly?: boolean;
-  recordLocked?: boolean;
   onChange: (status: AttendanceStatus | null) => void;
-  onToggleLock?: () => void;
 }) {
   const ordered = [...legends].sort((a, b) => a.sort_order - b.sort_order || a.code.localeCompare(b.code));
   const legend = ordered.find((item) => item.code === status);
@@ -127,7 +139,7 @@ export function StatusCell({
         : legend.hours_deducted < 0
           ? `${legend.label}: the whole meeting is missed`
           : `${legend.label}: removes ${legend.hours_deducted}h from ${hours}h`;
-  const locked = Boolean(readOnly || recordLocked);
+  const locked = Boolean(readOnly);
   return (
     <div className="flex items-center gap-1 pr-1">
       <button
@@ -176,16 +188,6 @@ export function StatusCell({
         <option value="">Unmarked</option>
         {ordered.map((item) => <option key={item.code} value={item.code}>{item.code} · {item.label}</option>)}
       </select>
-      <button
-        type="button"
-        className="lock-toggle"
-        aria-label={recordLocked ? 'Unlock attendance record' : 'Lock attendance record'}
-        aria-pressed={recordLocked}
-        disabled={readOnly}
-        onClick={onToggleLock}
-      >
-        {recordLocked ? '🔒' : '🔓'}
-      </button>
     </div>
   );
 }

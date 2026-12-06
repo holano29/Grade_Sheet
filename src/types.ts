@@ -51,6 +51,13 @@ export interface AttendanceLegend {
   sort_order: number;
 }
 
+export interface CancellationReason {
+  id: string;
+  class_id: string;
+  label: string;
+  sort_order: number;
+}
+
 export interface Program {
   id: string;
   code: string;
@@ -227,6 +234,8 @@ export interface ClassSession {
   room: string;
   hours: number;
   grading_period_id: string | null;
+  cancellation_reason_id: string | null;
+  pinned: boolean;
 }
 
 export interface AttendanceRecord {
@@ -247,6 +256,7 @@ export interface RecitationColumn {
   title: string;
   grading_period_id: string | null;
   order_index: number;
+  is_locked: boolean;
 }
 
 export interface RecitationExtraPoint {
@@ -298,6 +308,12 @@ export interface ReferenceData {
   templateNodes: GradeTemplateNode[];
 }
 
+export interface StudentNote {
+  class_id: string;
+  student_id: string;
+  body: string;
+}
+
 export interface ClassBundle {
   cls: ClassRecord;
   term: AcademicTerm;
@@ -316,6 +332,8 @@ export interface ClassBundle {
   recitationLocks: { session_id: string; student_id: string }[];
   extraLocks: { column_id: string; student_id: string }[];
   legends: AttendanceLegend[];
+  cancellationReasons: CancellationReason[];
+  studentNotes: StudentNote[];
 }
 
 export interface ImportResult {

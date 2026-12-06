@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import { flexRender, getCoreRowModel, useReactTable, type ColumnDef, type RowData } from '@tanstack/react-table';
 
 declare module '@tanstack/react-table' {
@@ -7,7 +8,7 @@ declare module '@tanstack/react-table' {
   }
 }
 
-export function DataGrid<T>({
+function DataGridView<T>({
   data,
   columns,
   getRowId,
@@ -64,21 +65,50 @@ export function DataGrid<T>({
   );
 }
 
-export function focusNeighbor(current: HTMLElement, key: string, shift: boolean) {
-  const root = current.closest('[data-grid]');
-  if (!root) return false;
-  const cells = [...root.querySelectorAll<HTMLElement>('[data-cell]')];
-  const [row, col] = (current.dataset.cell ?? '0:0').split(':').map(Number);
-  let next: HTMLElement | undefined;
+export const DataGrid = memo(DataGridView) as typeof DataGridView;
+
+function editable(cell: HTMLElement): boolean {
+  if (cell instanceof HTMLInputElement || cell instanceof HTMLButtonElement || cell instanceof HTMLSelectElement) return !cell.disabled;
+  return cell.getAttribute('aria-disabled') !== 'true';
+}
+
+function activate(cell: HTMLElement | undefined): boolean {
+  if (!cell) return false;
+  cell.focus();
+  if (cell instanceof HTMLInputElement && !cell.disabled) cell.select();
+  return document.activeElement === cell;
+}
+
+function neighbor(from: string, key: string, shift: boolean): HTMLElement | undefined {
+  const root = document.querySelector('[data-grid]');
+  if (!root) return undefined;
+  const cells = [...root.querySelectorAll<HTMLElement>('[data-cell]')].filter(editable);
+  const [row, col] = from.split(':').map(Number);
   if (key === 'Tab') {
-    const index = cells.indexOf(current);
-    next = cells[index + (shift ? -1 : 1)];
-  } else if (key === 'ArrowRight') next = cells.find((cell) => cell.dataset.cell === `${row}:${col + 1}`);
-  else if (key === 'ArrowLeft') next = cells.find((cell) => cell.dataset.cell === `${row}:${col - 1}`);
-  else if (key === 'ArrowDown' || key === 'Enter') next = cells.find((cell) => cell.dataset.cell === `${row + 1}:${col}`);
-  else if (key === 'ArrowUp') next = cells.find((cell) => cell.dataset.cell === `${row - 1}:${col}`);
-  if (!next) return false;
-  next.focus();
-  if (next instanceof HTMLInputElement) next.select();
-  return true;
+    const index = cells.findIndex((cell) => cell.dataset.cell === from);
+    return cells[index + (shift ? -1 : 1)];
+  }
+  const step = key === 'ArrowLeft' || key === 'ArrowUp' ? -1 : 1;
+  const vertical = key === 'ArrowDown' || key === 'ArrowUp' || key === 'Enter';
+  for (let cursor = (vertical ? row : col) + step; cursor >= 0 && cursor < 500; cursor += step) {
+    const address = vertical ? `${cursor}:${col}` : `${row}:${cursor}`;
+    const found = cells.find((cell) => cell.dataset.cell === address);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+export function focusNeighbor(current: HTMLElement, key: string, shift: boolean) {
+  const from = current.dataset.cell ?? '';
+  const target = neighbor(from, key, shift);
+  activate(target);
+  requestAnimationFrame(() => activate(neighbor(from, key, shift)));
+  return Boolean(target);
+}
+
+export function keepFocus(address: string) {
+  requestAnimationFrame(() => {
+    const cell = document.querySelector<HTMLElement>(`[data-grid] [data-cell="${address}"]`);
+    if (cell && editable(cell) && document.activeElement !== cell) activate(cell);
+  });
 }

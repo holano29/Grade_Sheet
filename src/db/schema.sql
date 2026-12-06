@@ -197,6 +197,23 @@ CREATE TABLE IF NOT EXISTS class_sessions (
   room TEXT NOT NULL DEFAULT '',
   hours REAL NOT NULL DEFAULT 1,
   grading_period_id TEXT,
+  cancellation_reason_id TEXT,
+  pinned INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS cancellation_reasons (
+  id TEXT PRIMARY KEY,
+  class_id TEXT NOT NULL,
+  label TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS session_omissions (
+  class_id TEXT NOT NULL,
+  session_date TEXT NOT NULL,
+  PRIMARY KEY (class_id, session_date),
   FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
 );
 
@@ -237,6 +254,7 @@ CREATE TABLE IF NOT EXISTS recitation_columns (
   title TEXT NOT NULL,
   grading_period_id TEXT,
   order_index INTEGER NOT NULL DEFAULT 0,
+  is_locked INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
 );
 
@@ -257,6 +275,15 @@ CREATE TABLE IF NOT EXISTS record_locks (
   student_id TEXT NOT NULL,
   PRIMARY KEY (kind, record_id, student_id),
   FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS student_notes (
+  class_id TEXT NOT NULL,
+  student_id TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (class_id, student_id),
+  FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE,
+  FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS grade_templates (

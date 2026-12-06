@@ -4,6 +4,7 @@ import { createDemoClass } from '../db/demo';
 import {
   addGradingPeriod,
   addSession,
+  addSessions,
   addStudent,
   addTerm,
   addTransmutationGroup,
@@ -17,6 +18,7 @@ import {
   deleteScale,
   deleteRecitationColumn,
   deleteSession,
+  deleteSessions,
   deleteTerm,
   deleteTransmutation,
   deleteYear,
@@ -28,22 +30,27 @@ import {
   insertComponentGroup,
   insertRecitationColumn,
   insertGradeNode,
+  clearOmissions,
   loadClassBundle,
   loadReference,
+  omitClassDates,
   removeEnrollment,
   renameRecitationColumn,
+  replaceCancellationReasons,
   replaceClassSlice,
   replaceDerivedScores,
+  derivedScoreStatements,
+  writeBatch,
   replaceLegends,
   replaceTerms,
   saveScale,
+  saveStudentNote,
   saveTransmutation,
   setActiveYear,
   setClassArchived,
   setEnrollment,
   setNodeLocks,
   setRecitationColumnPeriods,
-  setRecordLock,
   setSessionLock,
   setSessionPeriods,
   setSetting,
@@ -56,9 +63,6 @@ import {
   updateGradeNode,
   updateStudent,
   updateTerm,
-  writeAttendance,
-  writeExtraRecitation,
-  writeRecitation,
   writeScore,
   type BackupFile,
 } from '../db/database';
@@ -80,15 +84,16 @@ import {
   saveStructureTemplate,
   saveYearSection,
 } from '../db/offerings';
-import { buildExport, type ExportBundle, type ThemeName } from '../engine/exportEngine';
+import { buildExportAsync } from '../engine/exportBridge';
+import type { ExportBundle, ExportPaper, ExportReport, ThemeName } from '../engine/exportEngine';
+import { classResultsOnce } from '../engine/equivalentBridge';
 import {
   categoriesOf,
-  computeClass,
   descendants,
   syncDerivedScores,
   weightCheck,
 } from '../engine/gradeCalculator';
-import { hoursBetween, scheduleLabel, weekLabel } from '../engine/scheduleGenerator';
+import { generateRegularDates, hoursBetween, scheduleLabel, slotForDate, slotTiming, weekLabel } from '../engine/scheduleGenerator';
 import {
   groupFile,
   groupFromCsv,
@@ -106,13 +111,14 @@ import {
   scaleToJson,
 } from '../engine/tableExchange';
 import { saveBytes, pickBytes, pickTextFile } from '../lib/files';
-import { evenPercents, slug, uid } from '../lib/format';
+import { addDaysIso, evenPercents, slug, uid } from '../lib/format';
 import type {
   AcademicTerm,
   AcademicYear,
   AttendanceRecord,
   AttendanceLegend,
   AttendanceStatus,
+  CancellationReason,
   ClassRecord,
   ClassSession,
   ComponentGroup,
@@ -185,6 +191,8 @@ interface GradeState extends ReferenceData {
   recitationLocks: { session_id: string; student_id: string }[];
   extraLocks: { column_id: string; student_id: string }[];
   legends: AttendanceLegend[];
+  cancellationReasons: CancellationReason[];
+  studentNotes: { class_id: string; student_id: string; body: string }[];
   init: () => Promise<void>;
   answer: (accepted: boolean) => void;
   dismissFlash: () => void;
@@ -235,13 +243,17 @@ interface GradeState extends ReferenceData {
   renameExtraColumn: (id: string, title: string) => Promise<void>;
   removeRecitationColumn: (id: string) => Promise<void>;
   setExtraColumnPeriods: (columnIds: string[], periodId: string | null) => Promise<void>;
-  toggleAttendanceLock: (sessionId: string, studentId: string) => Promise<void>;
-  toggleRecitationLock: (sessionId: string, studentId: string) => Promise<void>;
-  toggleExtraLock: (columnId: string, studentId: string) => Promise<void>;
+  toggleExtraColumnLock: (id: string) => Promise<void>;
   saveLegends: (legends: AttendanceLegend[]) => Promise<boolean>;
+  saveCancellationReasons: (reasons: Pick<CancellationReason, 'id' | 'label'>[]) => Promise<boolean>;
   addMakeup: (date: string, note: string, start: string, end: string, room: string) => Promise<void>;
+  addClassWeek: () => Promise<void>;
+  addClassDay: (date: string, start: string, end: string, room: string) => Promise<void>;
   setMeetingPeriods: (sessionIds: string[], periodId: string | null) => Promise<void>;
+  setMeetingCancellation: (sessionId: string, reasonId: string | null) => Promise<void>;
+  setStudentNote: (studentId: string, body: string) => Promise<void>;
   removeSession: (id: string) => Promise<void>;
+  removeWeek: (sessionIds: string[]) => Promise<void>;
   toggleSessionLock: (id: string) => Promise<void>;
   saveTable: (table: TransmutationTable, ranges: TransmutationRange[], entries?: TransmutationEntry[]) => Promise<void>;
   removeTable: (id: string) => Promise<void>;
@@ -273,7 +285,7 @@ interface GradeState extends ReferenceData {
   redo: () => Promise<void>;
   downloadBackup: () => Promise<void>;
   restoreBackup: () => Promise<void>;
-  exportGrades: (options: { scope: 'term' | 'year'; format: 'xlsx' | 'pdf'; theme: ThemeName }) => Promise<boolean>;
+  exportGrades: (options: { scope: 'term' | 'year'; format: 'xlsx' | 'pdf' | 'csv'; theme: ThemeName; report?: ExportReport; includeNotes?: boolean; paper?: ExportPaper }) => Promise<boolean>;
 }
 
 const emptyReference: ReferenceData = {
@@ -303,6 +315,8 @@ const emptyReference: ReferenceData = {
 
 let booting = false;
 let flashTimer = 0;
+const scoreWrites = new Map<string, number>();
+let scoreWriteId = 0;
 
 function flash(message: string) {
   useGradeStore.setState({ flash: message });
@@ -310,6 +324,12 @@ function flash(message: string) {
   flashTimer = window.setTimeout(() => {
     if (useGradeStore.getState().flash === message) useGradeStore.setState({ flash: null });
   }, 4200);
+}
+
+function saveSheet(statements: { sql: string; params?: (string | number | null)[] }[]): Promise<void> {
+  return writeBatch(statements).then(() => undefined, () => {
+    flash('That change could not be saved.');
+  });
 }
 
 function ask(
@@ -353,7 +373,19 @@ function scoreSignature(scores: StudentScore[]): string {
     .join(';');
 }
 
-function clearClass(): Pick<GradeState, 'activeClassId' | 'classRecord' | 'term' | 'year' | 'roster' | 'nodes' | 'componentGroups' | 'periods' | 'scores' | 'sessions' | 'attendance' | 'recitation' | 'recitationColumns' | 'recitationExtras' | 'attendanceLocks' | 'recitationLocks' | 'extraLocks' | 'legends'> {
+function periodForMeeting(state: GradeState, date: string): string | null {
+  const start = state.classRecord?.start_date ?? date;
+  const label = weekLabel(start, date);
+  const sibling = state.sessions.find((item) => item.grading_period_id && weekLabel(start, item.session_date) === label);
+  if (sibling?.grading_period_id) return sibling.grading_period_id;
+  if (state.periods.length === 1) return state.periods[0]?.id ?? null;
+  const prior = state.sessions
+    .filter((item) => item.grading_period_id && item.session_date <= date)
+    .sort((a, b) => a.session_date.localeCompare(b.session_date));
+  return prior[prior.length - 1]?.grading_period_id ?? null;
+}
+
+function clearClass(): Pick<GradeState, 'activeClassId' | 'classRecord' | 'term' | 'year' | 'roster' | 'nodes' | 'componentGroups' | 'periods' | 'scores' | 'sessions' | 'attendance' | 'recitation' | 'recitationColumns' | 'recitationExtras' | 'attendanceLocks' | 'recitationLocks' | 'extraLocks' | 'legends' | 'cancellationReasons' | 'studentNotes'> {
   return {
     activeClassId: null,
     classRecord: null,
@@ -373,6 +405,8 @@ function clearClass(): Pick<GradeState, 'activeClassId' | 'classRecord' | 'term'
     recitationLocks: [],
     extraLocks: [],
     legends: [],
+    cancellationReasons: [],
+    studentNotes: [],
   };
 }
 
@@ -428,7 +462,7 @@ async function persistHistory() {
   });
 }
 
-function makeBundle(state: GradeState, classId: string, bundle: {
+async function makeBundle(state: GradeState, classId: string, bundle: {
   cls: ClassRecord;
   term: AcademicTerm;
   year: AcademicYear;
@@ -440,9 +474,24 @@ function makeBundle(state: GradeState, classId: string, bundle: {
   sessions: ClassSession[];
   attendance: AttendanceRecord[];
   legends: AttendanceLegend[];
-}): ExportBundle {
+}, notes: { studentId: string; body: string }[] = []): Promise<ExportBundle> {
   const scaleRanges = state.scaleRanges.filter((range) => range.scale_id === bundle.cls.active_grade_scale_id);
   const students = bundle.roster.filter((student) => student.status === 'ACTIVE');
+  const results = await classResultsOnce({
+    classId,
+    studentIds: students.map((student) => student.id),
+    nodes: bundle.nodes,
+    scores: bundle.scores,
+    tables: state.tables,
+    ranges: state.ranges,
+    scaleRanges,
+    context: {
+      entries: state.entries,
+      groupId: bundle.cls.transmutation_group_id,
+      periods: bundle.periods,
+      componentGroups: bundle.componentGroups,
+    },
+  });
   return {
     yearName: bundle.year.name,
     termName: bundle.term.name,
@@ -464,12 +513,8 @@ function makeBundle(state: GradeState, classId: string, bundle: {
     attendance: bundle.attendance,
     legends: bundle.legends,
     scaleRanges,
-    results: computeClass(students, classId, bundle.nodes, bundle.scores, state.tables, state.ranges, scaleRanges, {
-      entries: state.entries,
-      groupId: bundle.cls.transmutation_group_id,
-      periods: bundle.periods,
-      componentGroups: bundle.componentGroups,
-    }),
+    results,
+    notes,
   };
 }
 
@@ -558,6 +603,8 @@ export const useGradeStore = create<GradeState>()(
               recitationLocks: bundle.recitationLocks,
               extraLocks: bundle.extraLocks,
               legends: bundle.legends,
+              cancellationReasons: bundle.cancellationReasons,
+              studentNotes: bundle.studentNotes,
             }),
           );
         } catch (error) {
@@ -1081,10 +1128,23 @@ export const useGradeStore = create<GradeState>()(
           flash('Recitation is recorded on the Recitation page.');
           return;
         }
-        await writeScore(studentId, nodeId, raw, mark);
+        const prior = get().scores.find((score) => score.student_id === studentId && score.node_id === nodeId);
         const scores = get().scores.filter((score) => !(score.student_id === studentId && score.node_id === nodeId));
         if (raw !== null || mark.trim()) scores.push({ student_id: studentId, node_id: nodeId, raw_score: raw, raw_mark: mark.trim() });
+        const writeKey = `${studentId}\0${nodeId}`;
+        const token = ++scoreWriteId;
+        scoreWrites.set(writeKey, token);
         set({ scores });
+        void writeScore(studentId, nodeId, raw, mark).then(() => {
+          if (scoreWrites.get(writeKey) === token) scoreWrites.delete(writeKey);
+        }, () => {
+          if (scoreWrites.get(writeKey) !== token) return;
+          scoreWrites.delete(writeKey);
+          const restored = get().scores.filter((score) => !(score.student_id === studentId && score.node_id === nodeId));
+          if (prior) restored.push(prior);
+          set({ scores: restored });
+          flash('That change could not be saved.');
+        });
       },
       setScores: async (updates) => {
         const accepted = updates.filter((update) => {
@@ -1096,38 +1156,41 @@ export const useGradeStore = create<GradeState>()(
           flash('Those scores stay on their own page, or the component is locked.');
           return 0;
         }
-        await transaction(async () => {
-          for (const update of accepted) await writeScore(update.studentId, update.nodeId, update.raw, update.mark ?? '');
-        });
-        let scores = get().scores;
+        const prior = get().scores;
+        let scores = prior;
         for (const update of accepted) {
           const mark = (update.mark ?? '').trim();
+          const writeKey = `${update.studentId}\0${update.nodeId}`;
+          scoreWrites.set(writeKey, ++scoreWriteId);
           scores = scores.filter((score) => !(score.student_id === update.studentId && score.node_id === update.nodeId));
           if (update.raw !== null || mark) scores.push({ student_id: update.studentId, node_id: update.nodeId, raw_score: update.raw, raw_mark: mark });
         }
         set({ scores });
+        try {
+          await transaction(async () => {
+            for (const update of accepted) await writeScore(update.studentId, update.nodeId, update.raw, update.mark ?? '');
+          });
+        } catch {
+          set({ scores: prior });
+          flash('That change could not be saved.');
+          return 0;
+        }
         flash(`Recorded ${accepted.length} score${accepted.length === 1 ? '' : 's'}.`);
         return accepted.length;
       },
-      setRecitations: async (updates, extras = []) => {
+      setRecitations: (updates, extras = []) => {
         const accepted = updates.filter((update) => {
           const session = get().sessions.find((item) => item.id === update.sessionId);
-          const lockedRecord = get().recitationLocks.some((lock) => lock.session_id === update.sessionId && lock.student_id === update.studentId);
-          return session && !session.is_locked && !lockedRecord;
+          return session && !session.is_locked && !session.cancellation_reason_id;
         });
         const extraAccepted = extras.filter((update) => {
-          const column = get().recitationColumns.some((item) => item.id === update.columnId);
-          const lockedRecord = get().extraLocks.some((lock) => lock.column_id === update.columnId && lock.student_id === update.studentId);
-          return column && !lockedRecord;
+          const column = get().recitationColumns.find((item) => item.id === update.columnId);
+          return column && !column.is_locked;
         });
         if (!accepted.length && !extraAccepted.length) {
-          flash(updates.length ? 'Those meetings or records are locked.' : 'Those columns or records are locked.');
-          return 0;
+          flash(updates.length ? 'Those meetings are locked.' : 'Those columns are locked.');
+          return Promise.resolve(0);
         }
-        await transaction(async () => {
-          for (const update of accepted) await writeRecitation(update.sessionId, update.studentId, update.points);
-          for (const update of extraAccepted) await writeExtraRecitation(update.columnId, update.studentId, update.points);
-        });
         let recitation = get().recitation;
         for (const update of accepted) {
           recitation = recitation.filter((record) => !(record.session_id === update.sessionId && record.student_id === update.studentId));
@@ -1138,59 +1201,84 @@ export const useGradeStore = create<GradeState>()(
           recitationExtras = recitationExtras.filter((point) => !(point.column_id === update.columnId && point.student_id === update.studentId));
           if (update.points !== null) recitationExtras.push({ column_id: update.columnId, student_id: update.studentId, points: update.points });
         }
-        const recorded = accepted.length + extraAccepted.length;
         const scores = derivedScores(get(), { recitation, recitationExtras });
-        await replaceDerivedScores(get().nodes, scores);
         set({ recitation, recitationExtras, scores });
-        flash(`Recorded ${recorded} score${recorded === 1 ? '' : 's'}.`);
-        return recorded;
+        const statements = [
+          ...accepted.map((update) => update.points === null
+            ? { sql: 'DELETE FROM recitation_records WHERE session_id = ? AND student_id = ?', params: [update.sessionId, update.studentId] }
+            : { sql: `INSERT INTO recitation_records (session_id, student_id, points) VALUES (?, ?, ?)
+     ON CONFLICT(session_id, student_id) DO UPDATE SET points = excluded.points`, params: [update.sessionId, update.studentId, update.points] }),
+          ...extraAccepted.map((update) => update.points === null
+            ? { sql: 'DELETE FROM recitation_extra_points WHERE column_id = ? AND student_id = ?', params: [update.columnId, update.studentId] }
+            : { sql: `INSERT INTO recitation_extra_points (column_id, student_id, points) VALUES (?, ?, ?)
+     ON CONFLICT(column_id, student_id) DO UPDATE SET points = excluded.points`, params: [update.columnId, update.studentId, update.points] }),
+          ...derivedScoreStatements(get().nodes, scores),
+        ];
+        const recorded = accepted.length + extraAccepted.length;
+        return writeBatch(statements).then(() => {
+          flash(`Recorded ${recorded} score${recorded === 1 ? '' : 's'}.`);
+          return recorded;
+        }, () => {
+          flash('That change could not be saved.');
+          return 0;
+        });
       },
-      setAttendance: async (sessionId, studentId, status) => {
+      setAttendance: (sessionId, studentId, status) => {
         const session = get().sessions.find((item) => item.id === sessionId);
         if (session?.is_locked) {
           flash('This meeting is locked.');
-          return;
+          return Promise.resolve();
         }
-        if (get().attendanceLocks.some((lock) => lock.session_id === sessionId && lock.student_id === studentId)) {
-          flash('This attendance record is locked.');
-          return;
-        }
-        await writeAttendance(sessionId, studentId, status);
+        if (session?.cancellation_reason_id) return Promise.resolve();
         const attendance = get().attendance.filter((record) => !(record.session_id === sessionId && record.student_id === studentId));
         if (status) attendance.push({ session_id: sessionId, student_id: studentId, status });
         const scores = derivedScores(get(), { attendance });
-        await replaceDerivedScores(get().nodes, scores);
         set({ attendance, scores });
+        return saveSheet([
+          status
+            ? { sql: `INSERT INTO attendance_records (session_id, student_id, status) VALUES (?, ?, ?)
+     ON CONFLICT(session_id, student_id) DO UPDATE SET status = excluded.status`, params: [sessionId, studentId, status] }
+            : { sql: 'DELETE FROM attendance_records WHERE session_id = ? AND student_id = ?', params: [sessionId, studentId] },
+          ...derivedScoreStatements(get().nodes, scores),
+        ]);
       },
-      setRecitation: async (sessionId, studentId, points) => {
+      setRecitation: (sessionId, studentId, points) => {
         const session = get().sessions.find((item) => item.id === sessionId);
         if (session?.is_locked) {
           flash('This meeting is locked.');
-          return;
+          return Promise.resolve();
         }
-        if (get().recitationLocks.some((lock) => lock.session_id === sessionId && lock.student_id === studentId)) {
-          flash('This recitation record is locked.');
-          return;
-        }
-        await writeRecitation(sessionId, studentId, points);
+        if (session?.cancellation_reason_id) return Promise.resolve();
         const recitation = get().recitation.filter((record) => !(record.session_id === sessionId && record.student_id === studentId));
         if (points !== null) recitation.push({ session_id: sessionId, student_id: studentId, points });
         const scores = derivedScores(get(), { recitation });
-        await replaceDerivedScores(get().nodes, scores);
         set({ recitation, scores });
+        return saveSheet([
+          points === null
+            ? { sql: 'DELETE FROM recitation_records WHERE session_id = ? AND student_id = ?', params: [sessionId, studentId] }
+            : { sql: `INSERT INTO recitation_records (session_id, student_id, points) VALUES (?, ?, ?)
+     ON CONFLICT(session_id, student_id) DO UPDATE SET points = excluded.points`, params: [sessionId, studentId, points] },
+          ...derivedScoreStatements(get().nodes, scores),
+        ]);
       },
-      setExtraRecitation: async (columnId, studentId, points) => {
-        if (!get().recitationColumns.some((column) => column.id === columnId)) return;
-        if (get().extraLocks.some((lock) => lock.column_id === columnId && lock.student_id === studentId)) {
-          flash('This recitation record is locked.');
-          return;
+      setExtraRecitation: (columnId, studentId, points) => {
+        const column = get().recitationColumns.find((item) => item.id === columnId);
+        if (!column) return Promise.resolve();
+        if (column.is_locked) {
+          flash('This column is locked.');
+          return Promise.resolve();
         }
-        await writeExtraRecitation(columnId, studentId, points);
         const recitationExtras = get().recitationExtras.filter((point) => !(point.column_id === columnId && point.student_id === studentId));
         if (points !== null) recitationExtras.push({ column_id: columnId, student_id: studentId, points });
         const scores = derivedScores(get(), { recitationExtras });
-        await replaceDerivedScores(get().nodes, scores);
         set({ recitationExtras, scores });
+        return saveSheet([
+          points === null
+            ? { sql: 'DELETE FROM recitation_extra_points WHERE column_id = ? AND student_id = ?', params: [columnId, studentId] }
+            : { sql: `INSERT INTO recitation_extra_points (column_id, student_id, points) VALUES (?, ?, ?)
+     ON CONFLICT(column_id, student_id) DO UPDATE SET points = excluded.points`, params: [columnId, studentId, points] },
+          ...derivedScoreStatements(get().nodes, scores),
+        ]);
       },
       addRecitationColumn: async (title, periodId) => {
         const classId = get().activeClassId;
@@ -1203,6 +1291,7 @@ export const useGradeStore = create<GradeState>()(
           title: name,
           grading_period_id: period,
           order_index: get().recitationColumns.length,
+          is_locked: false,
         };
         await insertRecitationColumn(column);
         set({ recitationColumns: [...get().recitationColumns, column] });
@@ -1259,6 +1348,8 @@ export const useGradeStore = create<GradeState>()(
           session_type: 'MAKE_UP',
           topic_note: note.trim(),
           is_locked: false,
+          pinned: false,
+          cancellation_reason_id: null,
           start_time: start,
           end_time: end,
           room: room.trim(),
@@ -1267,6 +1358,149 @@ export const useGradeStore = create<GradeState>()(
         };
         await addSession(session);
         set({ sessions: [...get().sessions, session] });
+      },
+      addClassWeek: async () => {
+        const classId = get().activeClassId;
+        const record = get().classRecord;
+        if (!classId || !record) return;
+        const slots = record.slots;
+        if (!slots.length) {
+          flash('Set the weekly meeting days before adding a week.');
+          return;
+        }
+        const days = slots.map((slot) => slot.day);
+        const existing = new Set(get().sessions.map((session) => session.session_date));
+        const orderedDates = [...existing].sort();
+        const last = orderedDates[orderedDates.length - 1] ?? record.end_date ?? record.start_date;
+        let anchor = last;
+        let fresh: string[] = [];
+        for (let attempt = 0; attempt < 16 && !fresh.length; attempt += 1) {
+          fresh = generateRegularDates(addDaysIso(anchor, 1), addDaysIso(anchor, 7), days).filter((date) => !existing.has(date));
+          anchor = addDaysIso(anchor, 7);
+        }
+        if (!fresh.length) {
+          flash('No open week is left on this schedule.');
+          return;
+        }
+        const official = new Set(generateRegularDates(record.start_date, record.end_date, record.schedule_days));
+        const created: ClassSession[] = fresh.map((date) => ({
+          id: uid(),
+          class_id: classId,
+          session_date: date,
+          session_type: 'REGULAR',
+          topic_note: '',
+          is_locked: false,
+          pinned: !official.has(date),
+          cancellation_reason_id: null,
+          grading_period_id: periodForMeeting(get(), date),
+          ...slotTiming(slotForDate(slots, date)),
+        }));
+        await addSessions(created);
+        const restored = fresh.filter((date) => official.has(date));
+        if (restored.length) await clearOmissions(classId, restored);
+        set({ sessions: [...get().sessions, ...created] });
+      },
+      addClassDay: async (date, start, end, room) => {
+        const classId = get().activeClassId;
+        const record = get().classRecord;
+        if (!classId || !record) return;
+        if (get().sessions.some((session) => session.session_date === date)) {
+          flash('That day is already on the sheet.');
+          return;
+        }
+        const hours = hoursBetween(start, end);
+        if (hours <= 0) {
+          flash('The class needs an end time after its start time.');
+          return;
+        }
+        const official = generateRegularDates(record.start_date, record.end_date, record.schedule_days).includes(date);
+        const session: ClassSession = {
+          id: uid(),
+          class_id: classId,
+          session_date: date,
+          session_type: 'REGULAR',
+          topic_note: '',
+          is_locked: false,
+          pinned: !official,
+          cancellation_reason_id: null,
+          start_time: start,
+          end_time: end,
+          room: room.trim(),
+          hours,
+          grading_period_id: periodForMeeting(get(), date),
+        };
+        await addSession(session);
+        if (official) await clearOmissions(classId, [date]);
+        set({ sessions: [...get().sessions, session] });
+      },
+      setMeetingCancellation: (sessionId, reasonId) => {
+        const session = get().sessions.find((item) => item.id === sessionId);
+        if (!session) return Promise.resolve();
+        if (session.is_locked) {
+          flash('This meeting is locked.');
+          return Promise.resolve();
+        }
+        const sessions = get().sessions.map((item) => (item.id === sessionId ? { ...item, cancellation_reason_id: reasonId } : item));
+        const scores = derivedScores(get(), { sessions });
+        set({ sessions, scores });
+        return saveSheet([
+          { sql: 'UPDATE class_sessions SET cancellation_reason_id = ? WHERE id = ?', params: [reasonId, sessionId] },
+          ...derivedScoreStatements(get().nodes, scores),
+        ]);
+      },
+      setStudentNote: (studentId, body) => {
+        const classId = get().activeClassId;
+        if (!classId) return Promise.resolve();
+        const trimmed = body.trim();
+        const prior = get().studentNotes;
+        const studentNotes = prior.filter((note) => note.student_id !== studentId);
+        if (trimmed) studentNotes.push({ class_id: classId, student_id: studentId, body: trimmed });
+        set({ studentNotes });
+        return saveStudentNote(classId, studentId, trimmed).catch(() => {
+          set({ studentNotes: prior });
+          flash('That note could not be saved.');
+        });
+      },
+      removeWeek: async (ids) => {
+        const wanted = new Set(ids);
+        const targets = get().sessions.filter((session) => wanted.has(session.id));
+        if (!targets.length) return;
+        if (targets.some((session) => session.is_locked)) {
+          flash('Unlock the locked meeting in this week before removing it.');
+          return;
+        }
+        const used = targets.some((session) => (
+          get().attendance.some((record) => record.session_id === session.id)
+          || get().recitation.some((record) => record.session_id === session.id)
+        ));
+        const accepted = await ask(
+          set,
+          used
+            ? 'Remove this week and the attendance and recitation marks recorded in it?'
+            : 'Remove this week from the attendance and recitation sheets?',
+          'Remove week',
+        );
+        if (!accepted) return;
+        const record = get().classRecord;
+        const official = new Set(record ? generateRegularDates(record.start_date, record.end_date, record.schedule_days) : []);
+        const omit = targets
+          .filter((session) => session.session_type === 'REGULAR' && !session.pinned && official.has(session.session_date))
+          .map((session) => session.session_date);
+        await deleteSessions(targets.map((session) => session.id));
+        if (record && omit.length) await omitClassDates(record.id, omit);
+        const sessions = get().sessions.filter((session) => !wanted.has(session.id));
+        const attendance = get().attendance.filter((item) => !wanted.has(item.session_id));
+        const recitation = get().recitation.filter((item) => !wanted.has(item.session_id));
+        const scores = derivedScores(get(), { sessions, attendance, recitation });
+        await replaceDerivedScores(get().nodes, scores);
+        set({
+          sessions,
+          attendance,
+          recitation,
+          attendanceLocks: get().attendanceLocks.filter((lock) => !wanted.has(lock.session_id)),
+          recitationLocks: get().recitationLocks.filter((lock) => !wanted.has(lock.session_id)),
+          scores,
+        });
       },
       setMeetingPeriods: async (sessionIds, periodId) => {
         const wanted = new Set(sessionIds);
@@ -1320,17 +1554,42 @@ export const useGradeStore = create<GradeState>()(
         set({ legends: next, attendance, scores });
         return true;
       },
+      saveCancellationReasons: async (reasons) => {
+        const classId = get().activeClassId;
+        if (!classId) return false;
+        const next = reasons
+          .map((reason, index) => ({ id: reason.id, class_id: classId, label: reason.label.trim(), sort_order: index }))
+          .filter((reason) => reason.label);
+        if (next.some((reason) => reason.label.length > 80)) {
+          flash('Each reason needs 80 characters or fewer.');
+          return false;
+        }
+        const removed = get().cancellationReasons.filter((reason) => !next.some((item) => item.id === reason.id));
+        const used = removed.filter((reason) => get().sessions.some((session) => session.cancellation_reason_id === reason.id));
+        if (used.length) {
+          flash(`${used.map((reason) => reason.label).join(', ')} is still on a meeting. Set that meeting back to Class held first.`);
+          return false;
+        }
+        await replaceCancellationReasons(classId, next);
+        set({ cancellationReasons: next });
+        return true;
+      },
       removeSession: async (id) => {
         const session = get().sessions.find((item) => item.id === id);
         if (!session) return;
         if (session.is_locked) {
-          flash('This session is locked.');
+          flash('This meeting is locked.');
           return;
         }
         const used = get().attendance.some((record) => record.session_id === id) || get().recitation.some((record) => record.session_id === id);
         if (used) {
-          const accepted = await ask(set, 'Delete this session and its attendance and recitation marks?', 'Delete session');
+          const accepted = await ask(set, 'Remove this class day and its attendance and recitation marks?', 'Remove day');
           if (!accepted) return;
+        }
+        const record = get().classRecord;
+        if (record && session.session_type === 'REGULAR' && !session.pinned) {
+          const official = generateRegularDates(record.start_date, record.end_date, record.schedule_days);
+          if (official.includes(session.session_date)) await omitClassDates(record.id, [session.session_date]);
         }
         await deleteSession(id);
         const attendance = get().attendance.filter((record) => record.session_id !== id);
@@ -1346,32 +1605,12 @@ export const useGradeStore = create<GradeState>()(
           scores,
         });
       },
-      toggleAttendanceLock: async (sessionId, studentId) => {
-        const classId = get().activeClassId;
-        if (!classId) return;
-        const locked = !get().attendanceLocks.some((lock) => lock.session_id === sessionId && lock.student_id === studentId);
-        await setRecordLock(classId, 'attendance', sessionId, studentId, locked);
-        const attendanceLocks = get().attendanceLocks.filter((lock) => !(lock.session_id === sessionId && lock.student_id === studentId));
-        if (locked) attendanceLocks.push({ session_id: sessionId, student_id: studentId });
-        set({ attendanceLocks });
-      },
-      toggleRecitationLock: async (sessionId, studentId) => {
-        const classId = get().activeClassId;
-        if (!classId) return;
-        const locked = !get().recitationLocks.some((lock) => lock.session_id === sessionId && lock.student_id === studentId);
-        await setRecordLock(classId, 'recitation', sessionId, studentId, locked);
-        const recitationLocks = get().recitationLocks.filter((lock) => !(lock.session_id === sessionId && lock.student_id === studentId));
-        if (locked) recitationLocks.push({ session_id: sessionId, student_id: studentId });
-        set({ recitationLocks });
-      },
-      toggleExtraLock: async (columnId, studentId) => {
-        const classId = get().activeClassId;
-        if (!classId) return;
-        const locked = !get().extraLocks.some((lock) => lock.column_id === columnId && lock.student_id === studentId);
-        await setRecordLock(classId, 'extra', columnId, studentId, locked);
-        const extraLocks = get().extraLocks.filter((lock) => !(lock.column_id === columnId && lock.student_id === studentId));
-        if (locked) extraLocks.push({ column_id: columnId, student_id: studentId });
-        set({ extraLocks });
+      toggleExtraColumnLock: (id) => {
+        const column = get().recitationColumns.find((item) => item.id === id);
+        if (!column) return Promise.resolve();
+        const locked = !column.is_locked;
+        set({ recitationColumns: get().recitationColumns.map((item) => (item.id === id ? { ...item, is_locked: locked } : item)) });
+        return saveSheet([{ sql: 'UPDATE recitation_columns SET is_locked = ? WHERE id = ?', params: [locked ? 1 : 0, id] }]);
       },
       toggleSessionLock: async (id) => {
         const session = get().sessions.find((item) => item.id === id);
@@ -1631,9 +1870,13 @@ export const useGradeStore = create<GradeState>()(
         if (!state.activeClassId || !state.classRecord || !state.term || !state.year) return false;
         const ids = options.scope === 'year' ? await siblingClassIds(state.activeClassId) : [state.activeClassId];
         const bundles: ExportBundle[] = [];
+        const report = options.report ?? 'sheet';
         for (const classId of ids) {
           if (classId === state.activeClassId) {
-            bundles.push(makeBundle(get(), classId, {
+            const notes = options.includeNotes && report === 'progress'
+              ? state.studentNotes.map((note) => ({ studentId: note.student_id, body: note.body }))
+              : [];
+            bundles.push(await makeBundle(get(), classId, {
               cls: state.classRecord,
               term: state.term,
               year: state.year,
@@ -1645,20 +1888,29 @@ export const useGradeStore = create<GradeState>()(
               sessions: state.sessions,
               attendance: state.attendance,
               legends: state.legends,
-            }));
+            }, notes));
           } else {
             const loaded = await loadClassBundle(classId);
-            if (loaded) bundles.push(makeBundle(get(), classId, loaded));
+            if (loaded) {
+              const notes = options.includeNotes && report === 'progress'
+                ? loaded.studentNotes.map((note) => ({ studentId: note.student_id, body: note.body }))
+                : [];
+              bundles.push(await makeBundle(get(), classId, loaded, notes));
+            }
           }
         }
-        const file = await buildExport({
+        const file = await buildExportAsync({
           bundles,
           format: options.format,
           theme: options.theme,
           scope: options.scope,
+          report,
+          includeNotes: Boolean(options.includeNotes) && report === 'progress',
+          paper: options.paper,
           logos: { left: get().logoLeft, right: get().logoRight },
         });
-        return saveBytes(file.filename, file.bytes, file.mime, options.format === 'pdf' ? 'pdf' : 'xlsx');
+        const extension = options.format === 'pdf' ? 'pdf' : options.format === 'csv' ? 'csv' : 'xlsx';
+        return saveBytes(file.filename, file.bytes, file.mime, extension);
       },
     }),
     {
@@ -1677,7 +1929,18 @@ export const useGradeStore = create<GradeState>()(
         extraLocks: state.extraLocks,
         legends: state.legends,
       }),
-      equality: (past, current) => JSON.stringify(past) === JSON.stringify(current),
+      equality: (past, current) => past.nodes === current.nodes
+        && past.componentGroups === current.componentGroups
+        && past.scores === current.scores
+        && past.sessions === current.sessions
+        && past.attendance === current.attendance
+        && past.recitation === current.recitation
+        && past.recitationColumns === current.recitationColumns
+        && past.recitationExtras === current.recitationExtras
+        && past.attendanceLocks === current.attendanceLocks
+        && past.recitationLocks === current.recitationLocks
+        && past.extraLocks === current.extraLocks
+        && past.legends === current.legends,
     },
   ),
 );

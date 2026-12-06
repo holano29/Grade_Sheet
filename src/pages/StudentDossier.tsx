@@ -1,5 +1,7 @@
-import { useMemo, useState } from 'react';
-import { categoriesOf, classStats, computeClass, computeStudent, tallyAttendance } from '../engine/gradeCalculator';
+import { useEffect, useMemo, useState } from 'react';
+import { categoriesOf, classStats, computeStudent, isExcusedMark, tallyAttendance } from '../engine/gradeCalculator';
+import { useClassResults } from '../engine/equivalentBridge';
+import { ClassGradeScheduler } from '../components/ClassGradeScheduler';
 import { weekdayLabel } from '../engine/scheduleGenerator';
 import { formatGrade, formatPercent, studentLabel } from '../lib/format';
 import { EquivalentValue } from '../components/EquivalentValue';
@@ -13,39 +15,33 @@ export function StudentDossier({ studentId, onBack }: { studentId: string; onBac
   const [tab, setTab] = useState<'record' | 'summary'>('record');
   const [editing, setEditing] = useState(false);
   const classId = state.activeClassId ?? '';
-  const scaleRanges = state.scaleRanges.filter((range) => range.scale_id === state.classRecord?.active_grade_scale_id);
-  const active = state.roster.filter((entry) => entry.status === 'ACTIVE');
-  const results = useMemo(
-    () => computeClass(active, classId, state.nodes, state.scores, state.tables, state.ranges, scaleRanges, {
-      entries: state.entries,
-      groupId: state.classRecord?.transmutation_group_id ?? null,
-      periods: state.periods,
-      componentGroups: state.componentGroups,
-    }),
-    [active, classId, state.nodes, state.scores, state.tables, state.ranges, scaleRanges, state.entries, state.classRecord?.transmutation_group_id, state.periods, state.componentGroups],
-  );
-  const stats = classStats(results);
-  const result = useMemo(
-    () => (student ? computeStudent(student.id, classId, state.nodes, state.scores, state.tables, state.ranges, scaleRanges, {
-      entries: state.entries,
-      groupId: state.classRecord?.transmutation_group_id ?? null,
-      periods: state.periods,
-      componentGroups: state.componentGroups,
-    }) : null),
-    [student, classId, state.nodes, state.scores, state.tables, state.ranges, scaleRanges, state.entries, state.classRecord?.transmutation_group_id, state.periods, state.componentGroups],
-  );
+  const results = useClassResults(classId);
+  const activeIds = state.roster.filter((entry) => entry.status === 'ACTIVE').map((entry) => entry.id);
+  const stats = classStats(results.filter((item) => activeIds.includes(item.studentId)));
+  const result = student ? results.find((item) => item.studentId === student.id) ?? null : null;
   const categories = categoriesOf(state.nodes, classId);
   const sessions = [...state.sessions].sort((a, b) => a.session_date.localeCompare(b.session_date) || a.session_type.localeCompare(b.session_type));
   const attendance = state.attendance.filter((record) => record.student_id === studentId);
   const tally = tallyAttendance(attendance, sessions, state.legends);
-  const recitation = state.recitation.filter((record) => record.student_id === studentId);
+  const heldIds = new Set(sessions.filter((session) => !session.cancellation_reason_id).map((session) => session.id));
+  const recitation = state.recitation.filter((record) => record.student_id === studentId && heldIds.has(record.session_id));
   const recitationTotal = recitation.reduce((sum, record) => sum + record.points, 0);
 
-  if (!student || !result) {
+  if (!student) {
     return (
       <div className="mx-auto max-w-3xl px-5 py-6">
         <Button onClick={onBack}>Back to roster</Button>
         <p className="mt-4 text-sm text-muted">That student is no longer on this roster.</p>
+      </div>
+    );
+  }
+
+  if (!result) {
+    return (
+      <div className="mx-auto max-w-3xl px-5 py-6">
+        <ClassGradeScheduler classId={classId} />
+        <Button onClick={onBack}>Back to roster</Button>
+        <p className="mt-4 text-sm text-muted">Calculating this record…</p>
       </div>
     );
   }
@@ -57,6 +53,7 @@ export function StudentDossier({ studentId, onBack }: { studentId: string; onBac
 
   return (
     <div className="mx-auto max-w-5xl space-y-5 px-5 py-6">
+      <ClassGradeScheduler classId={classId} />
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <button type="button" className="text-sm text-muted underline" onClick={onBack}>Back to roster</button>
@@ -81,6 +78,8 @@ export function StudentDossier({ studentId, onBack }: { studentId: string; onBac
 
       {tab === 'record' ? (
         <div className="space-y-4">
+          <PrivateNote studentId={student.id} />
+          <WhatIf studentId={student.id} classId={classId} baseline={result.numeric} />
           <FinalLine numeric={result.numeric} display={result.representation.display} remark={result.representation.remark} risk={result.representation.risk} />
           {state.periods.length > 1 ? (
             <div className="flex flex-wrap gap-3">
@@ -124,7 +123,7 @@ export function StudentDossier({ studentId, onBack }: { studentId: string; onBac
                       return (
                         <tr key={component.nodeId} className="border-t border-line">
                           <td className="px-4 py-3">{node?.title ?? 'Component'}</td>
-                          <td className="px-4 py-3 tabular">{component.raw === null ? '—' : `${component.raw} / ${component.max}`}</td>
+                          <td className="px-4 py-3 tabular">{component.raw === null ? (isExcusedMark(component.mark) ? 'Excused' : '—') : `${component.raw} / ${component.max}`}</td>
                           <td className="px-4 py-3 tabular">{component.percentage === null ? '—' : `${component.percentage.toFixed(2)}%`}</td>
                           <td className="px-4 py-3"><EquivalentValue value={component.transmuted} /></td>
                           <td className="px-4 py-3 tabular">{component.contribution === null ? '—' : `${formatGrade(component.contribution)} · ${formatPercent(component.share ?? 0)}`}</td>
@@ -144,11 +143,12 @@ export function StudentDossier({ studentId, onBack }: { studentId: string; onBac
             <p className="text-base text-muted">{tally.percent === null ? 'No marks yet.' : `${tally.earned} of ${tally.possible} hours · ${tally.percent.toFixed(0)}%`}</p>
             <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {sessions.map((session) => {
-                const mark = attendance.find((record) => record.session_id === session.id)?.status ?? '—';
+                const reason = state.cancellationReasons.find((item) => item.id === session.cancellation_reason_id);
+                const mark = reason ? 'No class' : (attendance.find((record) => record.session_id === session.id)?.status ?? '—');
                 return (
                   <p key={session.id} className="rounded-lg bg-band px-3 py-2 text-base">
                     <span className="font-semibold">{mark}</span>
-                    <span className="text-muted"> · {weekdayLabel(session.session_date)} · {session.hours}h{session.room ? ` · ${session.room}` : ''}</span>
+                    <span className="text-muted"> · {weekdayLabel(session.session_date)} · {session.hours}h{session.room ? ` · ${session.room}` : ''}{reason ? ` · ${reason.label}` : ''}</span>
                   </p>
                 );
               })}
@@ -159,11 +159,12 @@ export function StudentDossier({ studentId, onBack }: { studentId: string; onBac
             <p className="text-base text-muted">{recitation.length ? `${recitationTotal} points across ${recitation.length} sessions` : 'No recitation points yet.'}</p>
             <div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {sessions.map((session) => {
-                const points = recitation.find((record) => record.session_id === session.id)?.points;
+                const reason = state.cancellationReasons.find((item) => item.id === session.cancellation_reason_id);
+                const points = reason ? null : recitation.find((record) => record.session_id === session.id)?.points;
                 return (
                   <p key={session.id} className="rounded-lg bg-band px-3 py-2 text-base">
-                    <span className="font-semibold tabular">{points ?? '—'}</span>
-                    <span className="text-muted"> · {weekdayLabel(session.session_date)}</span>
+                    <span className="font-semibold tabular">{reason ? 'No class' : (points ?? '—')}</span>
+                    <span className="text-muted"> · {weekdayLabel(session.session_date)}{reason ? ` · ${reason.label}` : ''}</span>
                   </p>
                 );
               })}
@@ -186,13 +187,14 @@ export function StudentDossier({ studentId, onBack }: { studentId: string; onBac
           meanGap={meanGap}
           categories={result.categories.map((category) => {
             const values = results
+              .filter((item) => activeIds.includes(item.studentId))
               .map((item) => item.categories.find((entry) => entry.nodeId === category.nodeId)?.transmuted)
               .filter((value): value is number => value !== null && value !== undefined);
             const classMean = values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
             return { title: category.title, student: category.transmuted, classMean };
           })}
           attendancePercent={tally.percent}
-          classAttendance={averageAttendance(active.map((entry) => entry.id), state.attendance, sessions, state.legends)}
+          classAttendance={averageAttendance(activeIds, state.attendance, sessions, state.legends)}
           recitationTotal={recitation.length ? recitationTotal : null}
           missing={result.categories.flatMap((category) => category.components.flatMap((component) => {
             if (component.raw !== null) return [];
@@ -342,6 +344,69 @@ function TabButton({ current, onClick, children }: { current: boolean; onClick: 
     <button type="button" className={`rounded-full px-4 py-2 text-base font-semibold ${current ? 'bg-accent text-on-accent' : 'bg-surface text-ink'}`} onClick={onClick}>
       {children}
     </button>
+  );
+}
+
+function PrivateNote({ studentId }: { studentId: string }) {
+  const saved = useGradeStore((state) => state.studentNotes.find((note) => note.student_id === studentId)?.body ?? '');
+  const setStudentNote = useGradeStore((state) => state.setStudentNote);
+  const [draft, setDraft] = useState(saved);
+  useEffect(() => setDraft(saved), [saved]);
+  return (
+    <section className="rounded-2xl border border-line bg-surface p-4">
+      <h3 className="font-display text-3xl">Private note</h3>
+      <p className="text-sm text-muted">Visible only in this grade book. It is not part of the grade.</p>
+      <textarea
+        className={`${controlClass} mt-3 min-h-[6rem]`}
+        value={draft}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => { if (draft.trim() !== saved) void setStudentNote(studentId, draft); }}
+      />
+    </section>
+  );
+}
+
+function WhatIf({ studentId, classId, baseline }: { studentId: string; classId: string; baseline: number | null }) {
+  const state = useGradeStore();
+  const choices = state.nodes
+    .filter((node) => node.class_id === classId && node.node_type === 'COMPONENT' && node.component_subtype !== 'ATTENDANCE' && node.component_subtype !== 'RECITATION')
+    .sort((a, b) => a.title.localeCompare(b.title));
+  const [nodeId, setNodeId] = useState(choices[0]?.id ?? '');
+  const [raw, setRaw] = useState('');
+  const scaleRanges = state.scaleRanges.filter((range) => range.scale_id === state.classRecord?.active_grade_scale_id);
+  const preview = useMemo(() => {
+    if (!nodeId || raw.trim() === '') return null;
+    const value = Number(raw);
+    if (!Number.isFinite(value) || value < 0) return null;
+    const scores = state.scores.filter((score) => !(score.student_id === studentId && score.node_id === nodeId));
+    scores.push({ student_id: studentId, node_id: nodeId, raw_score: Math.round(value * 100) / 100, raw_mark: '' });
+    return computeStudent(studentId, classId, state.nodes, scores, state.tables, state.ranges, scaleRanges, {
+      entries: state.entries,
+      groupId: state.classRecord?.transmutation_group_id ?? null,
+      periods: state.periods,
+      componentGroups: state.componentGroups,
+    });
+  }, [raw, nodeId, studentId, classId, state, scaleRanges]);
+  return (
+    <section className="rounded-2xl border border-line bg-surface p-4">
+      <h3 className="font-display text-3xl">What-if</h3>
+      <p className="text-sm text-muted">Try one score without saving it. The recorded grade stays as it is.</p>
+      <div className="mt-3 flex flex-wrap items-end gap-3">
+        <Field label="Component">
+          <select className={controlClass} value={nodeId} onChange={(event) => setNodeId(event.target.value)}>
+            {choices.map((choice) => <option key={choice.id} value={choice.id}>{choice.title} · max {choice.max_score}</option>)}
+          </select>
+        </Field>
+        <Field label="Trial score">
+          <input className={controlClass} inputMode="decimal" value={raw} onChange={(event) => setRaw(event.target.value)} />
+        </Field>
+      </div>
+      <p className="mt-3 text-base">
+        {preview
+          ? <>Preview final <EquivalentValue value={preview.numeric}>{formatGrade(preview.numeric)} · {preview.representation.display}</EquivalentValue>. Recorded final {formatGrade(baseline)}.</>
+          : 'Enter a score to preview the final grade.'}
+      </p>
+    </section>
   );
 }
 

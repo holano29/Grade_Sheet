@@ -1,7 +1,9 @@
 import { useMemo, useRef, useState } from 'react';
 import type { ColumnDef } from '@tanstack/react-table';
-import { categoriesInPeriod, classComputationCheck, classStats, computeClass } from '../engine/gradeCalculator';
+import { categoriesInPeriod, classComputationCheck, classStats } from '../engine/gradeCalculator';
+import { useClassResults } from '../engine/equivalentBridge';
 import { formatGrade, studentLabel } from '../lib/format';
+import { ClassGradeScheduler } from '../components/ClassGradeScheduler';
 import { EquivalentValue } from '../components/EquivalentValue';
 import { useGradeStore } from '../store/useGradeStore';
 import { DataGrid } from '../components/grids/DataGrid';
@@ -18,28 +20,26 @@ const TABS = [
 ] as const;
 
 export function OverviewPage() {
-  const state = useGradeStore();
+  const nodes = useGradeStore((state) => state.nodes);
+  const roster = useGradeStore((state) => state.roster);
+  const periods = useGradeStore((state) => state.periods);
+  const classId = useGradeStore((state) => state.activeClassId ?? '');
   const [tab, setTab] = useState<(typeof TABS)[number]['id']>('grades');
   const [showDropped, setShowDropped] = useState(false);
+  const [query, setQuery] = useState('');
+  const [view, setView] = useState<'all' | 'risk' | 'fail' | 'incomplete'>('all');
   const [inspector, setInspector] = useState<string | null>(null);
   const graphRef = useRef<GradeTreeHandle>(null);
-  const classId = state.activeClassId ?? '';
-  const scaleRanges = state.scaleRanges.filter((range) => range.scale_id === state.classRecord?.active_grade_scale_id);
-  const active = state.roster.filter((student) => student.status === 'ACTIVE').sort((a, b) => studentLabel(a).localeCompare(studentLabel(b)));
-  const results = useMemo(
-    () => computeClass(active, classId, state.nodes, state.scores, state.tables, state.ranges, scaleRanges, {
-      entries: state.entries,
-      groupId: state.classRecord?.transmutation_group_id ?? null,
-      periods: state.periods,
-      componentGroups: state.componentGroups,
-    }),
-    [active, classId, state.nodes, state.scores, state.tables, state.ranges, scaleRanges, state.entries, state.classRecord?.transmutation_group_id, state.periods, state.componentGroups],
+  const active = useMemo(
+    () => roster.filter((student) => student.status === 'ACTIVE').sort((a, b) => studentLabel(a).localeCompare(studentLabel(b))),
+    [roster],
   );
-  const stats = classStats(results);
-  const categories = state.nodes.filter((node) => node.node_type === 'CATEGORY' && node.class_id === classId).sort((a, b) => a.order_index - b.order_index);
-  const check = classId ? classComputationCheck(state.nodes, classId, state.periods) : null;
-  const homePeriod = state.periods[0]?.id ?? '';
-  const visible = showDropped ? [...state.roster].sort((a, b) => studentLabel(a).localeCompare(studentLabel(b))) : active;
+  const results = useClassResults(classId);
+  const stats = classStats(results.filter((result) => active.some((student) => student.id === result.studentId)));
+  const categories = nodes.filter((node) => node.node_type === 'CATEGORY' && node.class_id === classId).sort((a, b) => a.order_index - b.order_index);
+  const check = classId ? classComputationCheck(nodes, classId, periods) : null;
+  const homePeriod = periods[0]?.id ?? '';
+  const visible = showDropped ? [...roster].sort((a, b) => studentLabel(a).localeCompare(studentLabel(b))) : active;
 
   const columns = useMemo<ColumnDef<Row, unknown>[]>(() => {
     const byStudent = new Map(results.map((result) => [result.studentId, result]));
@@ -55,8 +55,8 @@ export function OverviewPage() {
           </div>
         ),
       },
-      ...(state.periods.length > 1 ? state.periods.flatMap((period) => {
-        const mine = categoriesInPeriod(state.nodes, classId, period.id, homePeriod);
+      ...(periods.length > 1 ? periods.flatMap((period) => {
+        const mine = categoriesInPeriod(nodes, classId, period.id, homePeriod);
         return [
           ...mine.map((category) => ({
             id: category.id,
@@ -106,15 +106,25 @@ export function OverviewPage() {
       },
       { id: 'remark', header: 'Remarks', cell: ({ row }) => byStudent.get(row.original.id)?.representation.remark ?? 'Incomplete' },
     ];
-  }, [categories, classId, homePeriod, results, state.nodes, state.periods]);
+  }, [categories, classId, homePeriod, nodes, periods, results]);
 
-  const rows: Row[] = visible.map((student) => ({
+  const rows: Row[] = visible.filter((student) => {
+    const result = results.find((item) => item.studentId === student.id);
+    const risk = result?.representation.risk;
+    if (view === 'risk' && risk !== 'watch' && risk !== 'fail') return false;
+    if (view === 'fail' && risk !== 'fail') return false;
+    if (view === 'incomplete' && (student.status === 'DROPPED' || result?.numeric != null)) return false;
+    const needle = query.trim().toLowerCase();
+    if (!needle) return true;
+    return studentLabel(student).toLowerCase().includes(needle) || student.student_number.toLowerCase().includes(needle);
+  }).map((student) => ({
     ...student,
     risk: results.find((result) => result.studentId === student.id)?.representation.risk ?? (student.status === 'DROPPED' ? 'dropped' : 'none'),
   }));
 
   return (
     <div className="space-y-4 px-5 py-5">
+      <ClassGradeScheduler classId={classId} />
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h2 className="font-display text-4xl">{tab === 'grades' ? 'Semester grade overview' : 'Graph view'}</h2>
@@ -151,15 +161,39 @@ export function OverviewPage() {
             <Stat label="Lowest" value={formatGrade(stats.lowest)} />
             <Stat label="At risk" value={String(stats.atRisk)} />
           </div>
-          <label className="flex items-center gap-2 text-sm">
-            <input type="checkbox" checked={showDropped} onChange={(event) => setShowDropped(event.target.checked)} />
-            Show dropped students
-          </label>
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              className="h-9 rounded-md border border-line bg-surface px-3 text-sm"
+              value={query}
+              placeholder="Find a student"
+              aria-label="Find a student"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            {([
+              ['all', 'All'],
+              ['risk', 'At risk'],
+              ['fail', 'Failing'],
+              ['incomplete', 'Incomplete'],
+            ] as const).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`rounded-full px-3 py-1 text-sm font-semibold ${view === id ? 'bg-accent text-on-accent' : 'bg-surface text-ink'}`}
+                onClick={() => setView(id)}
+              >
+                {label}
+              </button>
+            ))}
+            <label className="flex items-center gap-2 text-sm">
+              <input type="checkbox" checked={showDropped} onChange={(event) => setShowDropped(event.target.checked)} />
+              Show dropped students
+            </label>
+          </div>
           <DataGrid
             data={rows}
             columns={columns}
             getRowId={(row) => row.id}
-            empty="Add students to start recording grades."
+            empty={query.trim() || view !== 'all' ? 'No students match this view.' : 'Add students to start recording grades.'}
             rowClassName={(row) => row.status === 'DROPPED' ? 'row-dropped' : row.risk === 'fail' ? 'row-fail' : row.risk === 'watch' ? 'row-watch' : ''}
           />
         </>

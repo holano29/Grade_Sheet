@@ -1,30 +1,51 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ColumnDef } from '@tanstack/react-table';
+import { Trash2 } from 'lucide-react';
 import { tallyAttendance } from '../engine/gradeCalculator';
-import { hoursBetween, SCHEDULE_DAYS, sortSlots, weekLabel, weekdayLabel } from '../engine/scheduleGenerator';
+import { hoursBetween, SCHEDULE_DAYS, slotForDate, sortSlots, weekLabel, weekdayLabel } from '../engine/scheduleGenerator';
 import { studentLabel, todayIso, uid } from '../lib/format';
+import { attendanceStatus } from '../store/sheetIndex';
 import { useGradeStore } from '../store/useGradeStore';
 import { DataGrid } from '../components/grids/DataGrid';
 import { StatusCell } from '../components/grids/cells';
+import { NoClassSelect } from '../components/NoClassSelect';
 import { Button, Field, Modal, controlClass } from '../components/ui';
 import { PeriodMeetingsModal } from '../components/PeriodMeetingsModal';
-import type { AttendanceLegend, RosterEntry, ScheduleSlot } from '../types';
+import type { AttendanceLegend, CancellationReason, RosterEntry, ScheduleSlot } from '../types';
+
+function rosterId(row: RosterEntry) {
+  return row.id;
+}
 
 export function AttendancePage() {
-  const state = useGradeStore();
+  const roster = useGradeStore((store) => store.roster);
+  const sessions = useGradeStore((store) => store.sessions);
+  const legends = useGradeStore((store) => store.legends);
+  const startDate = useGradeStore((store) => store.classRecord?.start_date);
   const [showDropped, setShowDropped] = useState(false);
   const [open, setOpen] = useState(false);
+  const [addingDay, setAddingDay] = useState(false);
   const [editingSchedule, setEditingSchedule] = useState(false);
   const [editingLegends, setEditingLegends] = useState(false);
+  const [editingReasons, setEditingReasons] = useState(false);
   const [editingPeriods, setEditingPeriods] = useState(false);
-  const students = [...state.roster].filter((student) => showDropped || student.status === 'ACTIVE').sort((a, b) => studentLabel(a).localeCompare(studentLabel(b)));
-  const sessions = [...state.sessions].sort((a, b) => a.session_date.localeCompare(b.session_date) || (a.session_type === 'REGULAR' ? -1 : 1));
-  const start = state.classRecord?.start_date ?? sessions[0]?.session_date ?? todayIso();
-  const legends = [...state.legends].sort((a, b) => a.sort_order - b.sort_order || a.code.localeCompare(b.code));
+  const students = useMemo(
+    () => [...roster].filter((student) => showDropped || student.status === 'ACTIVE').sort((a, b) => studentLabel(a).localeCompare(studentLabel(b))),
+    [roster, showDropped],
+  );
+  const orderedSessions = useMemo(
+    () => [...sessions].sort((a, b) => a.session_date.localeCompare(b.session_date) || (a.session_type === 'REGULAR' ? -1 : 1)),
+    [sessions],
+  );
+  const orderedLegends = useMemo(
+    () => [...legends].sort((a, b) => a.sort_order - b.sort_order || a.code.localeCompare(b.code)),
+    [legends],
+  );
+  const start = startDate ?? orderedSessions[0]?.session_date ?? todayIso();
 
   const columns = useMemo<ColumnDef<RosterEntry, unknown>[]>(() => {
-    const groups = new Map<string, typeof sessions>();
-    for (const session of sessions) {
+    const groups = new Map<string, typeof orderedSessions>();
+    for (const session of orderedSessions) {
       const label = weekLabel(start, session.session_date);
       groups.set(label, [...(groups.get(label) ?? []), session]);
     }
@@ -35,11 +56,17 @@ export function AttendancePage() {
     for (const [label, weekSessions] of groups) {
       grouped.push({
         id: label,
-        header: label,
+        header: () => (
+          <div className="flex items-center justify-center gap-2">
+            <span>{label}</span>
+            <button type="button" className="delete-meeting" aria-label={`Remove ${label}`} title={`Remove ${label}`} onClick={() => void useGradeStore.getState().removeWeek(weekSessions.map((session) => session.id))}><Trash2 size={14} /></button>
+          </div>
+        ),
         columns: weekSessions.map((session) => {
           const columnIndex = col;
           col += 1;
           const when = session.start_time && session.end_time ? `${session.start_time}–${session.end_time}` : 'Time not set';
+          const cancelled = Boolean(session.cancellation_reason_id);
           return {
             id: session.id,
             header: () => (
@@ -47,28 +74,17 @@ export function AttendancePage() {
                 <div>{weekdayLabel(session.session_date)}</div>
                 <div className="font-normal">{when} · {session.hours}h</div>
                 <div className="font-normal">{session.room || 'No room'}{session.session_type === 'MAKE_UP' ? ` · Make-up${session.topic_note ? ` · ${session.topic_note}` : ''}` : ''}</div>
-                <div className="mt-1 flex justify-center">
-                  <button type="button" className="lock-toggle" aria-label={session.is_locked ? 'Unlock meeting' : 'Lock meeting'} aria-pressed={session.is_locked} onClick={() => void state.toggleSessionLock(session.id)}>{session.is_locked ? '🔒' : '🔓'}</button>
-                  {session.session_type === 'MAKE_UP' ? <button type="button" onClick={() => void state.removeSession(session.id)}>Remove</button> : null}
+                <NoClassSelect sessionId={session.id} reasonId={session.cancellation_reason_id} locked={session.is_locked} />
+                <div className="meeting-actions">
+                  <button type="button" className="lock-toggle" aria-label={session.is_locked ? 'Unlock meeting' : 'Lock meeting'} aria-pressed={session.is_locked} onClick={() => void useGradeStore.getState().toggleSessionLock(session.id)}>{session.is_locked ? '🔒' : '🔓'}</button>
+                  <span className="meeting-action-sep" aria-hidden="true" />
+                  <button type="button" className="delete-meeting" aria-label="Remove class day" title="Remove class day" onClick={() => void useGradeStore.getState().removeSession(session.id)}><Trash2 size={14} /></button>
                 </div>
               </div>
             ),
-            cell: ({ row }: { row: { original: RosterEntry; index: number } }) => {
-              const recordLocked = state.attendanceLocks.some((lock) => lock.session_id === session.id && lock.student_id === row.original.id);
-              return (
-                <StatusCell
-                  row={row.index}
-                  col={columnIndex}
-                  legends={legends}
-                  hours={session.hours}
-                  readOnly={session.is_locked}
-                  recordLocked={recordLocked}
-                  status={state.attendance.find((record) => record.session_id === session.id && record.student_id === row.original.id)?.status ?? null}
-                  onChange={(status) => void state.setAttendance(session.id, row.original.id, status)}
-                  onToggleLock={() => void state.toggleAttendanceLock(session.id, row.original.id)}
-                />
-              );
-            },
+            cell: ({ row }: { row: { original: RosterEntry; index: number } }) => (
+              <AttendanceMark sessionId={session.id} studentId={row.original.id} row={row.index} col={columnIndex} hours={session.hours} readOnly={session.is_locked || cancelled} legends={orderedLegends} />
+            ),
           };
         }),
       });
@@ -77,47 +93,25 @@ export function AttendancePage() {
       id: 'summary',
       header: 'Hour totals',
       columns: [
-        ...legends.map((legend) => ({
+        ...orderedLegends.map((legend) => ({
           id: `sum-${legend.code}`,
           header: legend.code,
-          cell: ({ row }: { row: { original: RosterEntry } }) => {
-            const tally = tallyAttendance(
-              state.attendance.filter((record) => record.student_id === row.original.id),
-              sessions,
-              legends,
-            );
-            return tally.counts[legend.code] ?? 0;
-          },
+          cell: ({ row }: { row: { original: RosterEntry } }) => <HourCount studentId={row.original.id} code={legend.code} />,
         })),
         {
           id: 'hours',
           header: 'Hours',
-          cell: ({ row }: { row: { original: RosterEntry } }) => {
-            const tally = tallyAttendance(
-              state.attendance.filter((record) => record.student_id === row.original.id),
-              sessions,
-              legends,
-            );
-            if (tally.percent === null) return '—';
-            return `${tally.earned}/${tally.possible || '—'}`;
-          },
+          cell: ({ row }: { row: { original: RosterEntry } }) => <HourTotal studentId={row.original.id} />,
         },
         {
           id: 'percent',
           header: '%',
-          cell: ({ row }: { row: { original: RosterEntry } }) => {
-            const tally = tallyAttendance(
-              state.attendance.filter((record) => record.student_id === row.original.id),
-              sessions,
-              legends,
-            );
-            return tally.percent === null ? '—' : `${tally.percent.toFixed(0)}%`;
-          },
+          cell: ({ row }: { row: { original: RosterEntry } }) => <HourPercent studentId={row.original.id} />,
         },
       ],
     });
     return grouped;
-  }, [sessions, start, state, legends]);
+  }, [orderedSessions, start, orderedLegends]);
 
   return (
     <div className="space-y-4 px-5 py-5">
@@ -125,9 +119,9 @@ export function AttendancePage() {
         <div>
           <h2 className="font-display text-4xl">Attendance</h2>
           <p className="max-w-3xl text-sm text-muted">
-            Each meeting is worth its scheduled hours. Click a cell to cycle marks, or press P, L, A, E, or 1–9 for L1–L9.
-            A mark that removes at least as many hours as the meeting lasts counts as absent. On a 2-hour class, L2 removes 2 hours.
-            This sheet lists the whole semester. A grading period’s attendance and recitation use only the meetings included for that period.
+            Each meeting is worth its scheduled hours. Add or remove a week, or a single class day, and the recitation sheet follows the same meetings.
+            If a scheduled class was not held, choose the reason on that day. Add, rename, or delete those reasons with No-class reasons. A meeting that was not held is left out of the hours.
+            Click a cell to cycle marks, or press P, L, A, E, or 1–9 for L1–L9.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -135,16 +129,77 @@ export function AttendancePage() {
           <Button onClick={() => setEditingPeriods(true)}>Period meetings</Button>
           <Button onClick={() => setEditingSchedule(true)}>Meeting times</Button>
           <Button onClick={() => setEditingLegends(true)}>Edit marks</Button>
+          <Button onClick={() => setEditingReasons(true)}>No-class reasons</Button>
+          <Button onClick={() => void useGradeStore.getState().addClassWeek()}>Add week</Button>
+          <Button onClick={() => setAddingDay(true)}>Add class day</Button>
           <Button variant="primary" onClick={() => setOpen(true)}>+ Add make-up / special class</Button>
         </div>
       </div>
-      <DataGrid data={students} columns={columns} getRowId={(row) => row.id} empty="Add students, then mark the sessions." />
+      <DataGrid data={students} columns={columns} getRowId={rosterId} empty="Add students, then mark the sessions." />
       <MakeupModal open={open} onClose={() => setOpen(false)} />
+      <ClassDayModal open={addingDay} onClose={() => setAddingDay(false)} />
       <ScheduleModal open={editingSchedule} onClose={() => setEditingSchedule(false)} />
       <LegendModal open={editingLegends} onClose={() => setEditingLegends(false)} />
+      <ReasonsModal open={editingReasons} onClose={() => setEditingReasons(false)} />
       <PeriodMeetingsModal open={editingPeriods} onClose={() => setEditingPeriods(false)} />
     </div>
   );
+}
+
+function AttendanceMark({ sessionId, studentId, row, col, hours, readOnly, legends }: {
+  sessionId: string;
+  studentId: string;
+  row: number;
+  col: number;
+  hours: number;
+  readOnly: boolean;
+  legends: AttendanceLegend[];
+}) {
+  const status = useGradeStore((store) => attendanceStatus(store.attendance, sessionId, studentId));
+  return (
+    <StatusCell
+      row={row}
+      col={col}
+      legends={legends}
+      hours={hours}
+      readOnly={readOnly}
+      status={status}
+      onChange={(next) => void useGradeStore.getState().setAttendance(sessionId, studentId, next)}
+    />
+  );
+}
+
+function HourCount({ studentId, code }: { studentId: string; code: string }) {
+  const count = useGradeStore((store) => tallyAttendance(
+    store.attendance.filter((record) => record.student_id === studentId),
+    store.sessions,
+    store.legends,
+  ).counts[code] ?? 0);
+  return count;
+}
+
+function HourTotal({ studentId }: { studentId: string }) {
+  const label = useGradeStore((store) => {
+    const tally = tallyAttendance(
+      store.attendance.filter((record) => record.student_id === studentId),
+      store.sessions,
+      store.legends,
+    );
+    return tally.percent === null ? '—' : `${tally.earned}/${tally.possible || '—'}`;
+  });
+  return label;
+}
+
+function HourPercent({ studentId }: { studentId: string }) {
+  const label = useGradeStore((store) => {
+    const tally = tallyAttendance(
+      store.attendance.filter((record) => record.student_id === studentId),
+      store.sessions,
+      store.legends,
+    );
+    return tally.percent === null ? '—' : `${tally.percent.toFixed(0)}%`;
+  });
+  return label;
 }
 
 function MakeupModal({ open, onClose }: { open: boolean; onClose: () => void }) {
@@ -183,8 +238,8 @@ function MakeupModal({ open, onClose }: { open: boolean; onClose: () => void }) 
 }
 
 function ScheduleModal({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const state = useGradeStore();
-  const record = state.classRecord;
+  const record = useGradeStore((store) => store.classRecord);
+  const editClass = useGradeStore((store) => store.editClass);
   const [slots, setSlots] = useState<ScheduleSlot[]>(record?.slots ?? []);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -214,7 +269,7 @@ function ScheduleModal({ open, onClose }: { open: boolean; onClose: () => void }
           setError('Each meeting needs an end time after its start time.');
           return;
         }
-        void state.editClass({ ...record, slots: next, schedule_days: next.map((slot) => slot.day) });
+        void editClass({ ...record, slots: next, schedule_days: next.map((slot) => slot.day) });
         onClose();
       }}>
         <p className="text-sm text-muted">These hours are the attendance total for that day. Changing them updates every regular meeting already on the sheet.</p>
@@ -247,6 +302,90 @@ function ScheduleModal({ open, onClose }: { open: boolean; onClose: () => void }
         <div className="flex justify-end gap-2">
           <Button onClick={onClose}>Cancel</Button>
           <Button variant="primary" type="submit">Save schedule</Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function ClassDayModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const slots = useGradeStore((store) => store.classRecord?.slots ?? []);
+  const addClassDay = useGradeStore((store) => store.addClassDay);
+  const [date, setDate] = useState(todayIso());
+  const [start, setStart] = useState('08:00');
+  const [end, setEnd] = useState('09:00');
+  const [room, setRoom] = useState('');
+
+  function applyDate(next: string, source = slots) {
+    setDate(next);
+    const slot = slotForDate(source, next);
+    if (!slot) return;
+    setStart(slot.start_time);
+    setEnd(slot.end_time);
+    setRoom(slot.room);
+  }
+
+  useEffect(() => {
+    if (open) applyDate(todayIso());
+  }, [open]);
+
+  return (
+    <Modal open={open} title="Add a class day" onClose={onClose}>
+      <form className="space-y-3" onSubmit={(event) => {
+        event.preventDefault();
+        void addClassDay(date, start, end, room);
+        onClose();
+      }}>
+        <p className="text-sm text-muted">The day is added to attendance and recitation. A weekday on the weekly schedule uses that meeting’s time and room.</p>
+        <Field label="Date">
+          <input className={controlClass} type="date" value={date} onChange={(event) => applyDate(event.target.value)} required />
+        </Field>
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Field label="Start"><input className={controlClass} type="time" value={start} onChange={(event) => setStart(event.target.value)} required /></Field>
+          <Field label="End"><input className={controlClass} type="time" value={end} onChange={(event) => setEnd(event.target.value)} required /></Field>
+        </div>
+        <Field label="Room"><input className={controlClass} value={room} onChange={(event) => setRoom(event.target.value)} /></Field>
+        <div className="flex justify-end gap-2">
+          <Button onClick={onClose}>Cancel</Button>
+          <Button variant="primary" type="submit">Add day</Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function ReasonsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const reasons = useGradeStore((store) => store.cancellationReasons);
+  const classId = useGradeStore((store) => store.activeClassId ?? '');
+  const saveCancellationReasons = useGradeStore((store) => store.saveCancellationReasons);
+  const [draft, setDraft] = useState<CancellationReason[]>(reasons);
+  useEffect(() => {
+    if (open) setDraft([...reasons].sort((a, b) => a.sort_order - b.sort_order || a.label.localeCompare(b.label)));
+  }, [open, reasons]);
+
+  return (
+    <Modal open={open} title="Reasons a class was not held" onClose={onClose}>
+      <form className="space-y-3" onSubmit={(event) => {
+        event.preventDefault();
+        void saveCancellationReasons(draft).then((saved) => { if (saved) onClose(); });
+      }}>
+        <p className="text-sm text-muted">These choices appear on every scheduled day in attendance and recitation. Edit a reason, add one, or delete one that is no longer used. Class held means the meeting took place.</p>
+        <div className="space-y-2">
+          {draft.map((reason) => (
+            <div key={reason.id} className="flex items-end gap-2">
+              <div className="min-w-0 flex-1">
+                <Field label="Reason">
+                  <input className={controlClass} value={reason.label} onChange={(event) => setDraft(draft.map((item) => item.id === reason.id ? { ...item, label: event.target.value } : item))} required />
+                </Field>
+              </div>
+              <button type="button" className="delete-meeting mb-1" aria-label={`Delete ${reason.label || 'reason'}`} title="Delete reason" onClick={() => setDraft(draft.filter((item) => item.id !== reason.id))}><Trash2 size={14} /></button>
+            </div>
+          ))}
+        </div>
+        <Button onClick={() => setDraft([...draft, { id: uid(), class_id: classId, label: '', sort_order: draft.length }])}>Add a reason</Button>
+        <div className="flex justify-end gap-2">
+          <Button onClick={onClose}>Cancel</Button>
+          <Button variant="primary" type="submit">Save reasons</Button>
         </div>
       </form>
     </Modal>
