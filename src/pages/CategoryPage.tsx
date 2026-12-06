@@ -1,12 +1,14 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type { ColumnDef } from '@tanstack/react-table';
-import { componentsOf, computeStudent, numberStats } from '../engine/gradeCalculator';
+import { componentsOf, componentPeriodId, computeStudent, numberStats } from '../engine/gradeCalculator';
 import { evenPercents, formatGrade, formatPercent, studentLabel } from '../lib/format';
+import { parseScoreTable, scoreGridText, scoreToken, writeClipboard } from '../lib/scoreClipboard';
 import { EquivalentValue } from '../components/EquivalentValue';
 import { useGradeStore } from '../store/useGradeStore';
 import { DataGrid } from '../components/grids/DataGrid';
 import { NumberCell } from '../components/grids/cells';
+import { Button } from '../components/ui';
 import type { ComponentGroup, ContributionMode, GradeNode, RosterEntry } from '../types';
 
 export function CategoryPage() {
@@ -14,6 +16,8 @@ export function CategoryPage() {
   const state = useGradeStore();
   const [equivalents, setEquivalents] = useState(false);
   const [showDropped, setShowDropped] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
   const category = state.nodes.find((node) => node.id === categoryId);
   const classId = state.activeClassId ?? '';
   const items = componentsOf(state.nodes, classId, categoryId);
@@ -25,6 +29,48 @@ export function CategoryPage() {
   const mode = category?.contribution_mode ?? 'CUSTOM';
   const groups = state.componentGroups.filter((group) => group.category_id === categoryId);
   const shares = evenPercents(items.length);
+
+  function shownScore(studentId: string, nodeId: string): string {
+    const score = state.scores.find((item) => item.student_id === studentId && item.node_id === nodeId);
+    return scoreText(score?.raw_score, score?.raw_mark);
+  }
+
+  async function pasteScores(startRow: number, startCol: number, table: string[][]) {
+    const updates: { studentId: string; nodeId: string; raw: number | null; mark: string }[] = [];
+    table.forEach((line, rowOffset) => {
+      const student = students[startRow + rowOffset];
+      if (!student) return;
+      line.forEach((token, colOffset) => {
+        const item = items[startCol + colOffset];
+        if (!item || !canEditScore(item, state.nodes)) return;
+        const score = scoreToken(token);
+        updates.push({ studentId: student.id, nodeId: item.id, raw: score.raw, mark: score.mark });
+      });
+    });
+    if (updates.length) await state.setScores(updates);
+  }
+
+  function copyBlock(startRow: number, startCol: number): string {
+    return scoreGridText(students.slice(startRow).map((student) => items.slice(startCol).map((item) => shownScore(student.id, item.id))));
+  }
+
+  async function copySheet() {
+    const header = ['Student', ...items.map((item) => item.title)];
+    const rows = students.map((student) => [studentLabel(student), ...items.map((item) => shownScore(student.id, item.id))]);
+    try {
+      await writeClipboard(scoreGridText([header, ...rows]));
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1600);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  async function pasteFile(file: File) {
+    const table = parseScoreTable(await file.text());
+    const startCol = Math.max(items.findIndex((item) => canEditScore(item, state.nodes)), 0);
+    await pasteScores(0, startCol, table);
+  }
 
   const columns = useMemo<ColumnDef<RosterEntry, unknown>[]>(() => {
     const base: ColumnDef<RosterEntry, unknown>[] = [
@@ -42,6 +88,17 @@ export function CategoryPage() {
         .filter((value): value is number => value !== null && value !== undefined);
       const stats = numberStats(raws);
       const derived = item.component_subtype === 'ATTENDANCE' || item.component_subtype === 'RECITATION';
+      const recitation = item.component_subtype === 'RECITATION';
+      const periodId = componentPeriodId(item, state.nodes);
+      const periodName = state.periods.find((period) => period.id === periodId)?.name ?? '';
+      const recitationGrades = new Map<string, number | null>();
+      if (recitation) {
+        for (const student of students) {
+          const result = computeStudent(student.id, classId, state.nodes, state.scores, state.tables, state.ranges, scaleRanges, gradeContext);
+          const graded = result.categories.find((entry) => entry.nodeId === categoryId)?.components.find((component) => component.nodeId === item.id);
+          recitationGrades.set(student.id, graded?.transmuted ?? null);
+        }
+      }
       base.push({
         id: item.id,
         header: () => (
@@ -51,13 +108,14 @@ export function CategoryPage() {
               <button type="button" aria-label={item.is_locked ? 'Unlock component' : 'Lock component'} onClick={() => void state.toggleLock(item.id)}>{item.is_locked ? '🔒' : '🔓'}</button>
             </div>
             <div className="font-normal">max {item.max_score} · {shareLabel(item, index, items.length, shares, mode, state.componentGroups)}</div>
-            <div className="font-normal text-muted">μ {formatGrade(stats.mean)} · ↑ {formatGrade(stats.high)} · ↓ {formatGrade(stats.low)}</div>
+            {recitation && periodName ? <div className="font-normal">{periodName}</div> : null}
+            <div className="font-normal text-muted">{recitation ? 'Points and grade are computed' : `μ ${formatGrade(stats.mean)} · ↑ ${formatGrade(stats.high)} · ↓ ${formatGrade(stats.low)}`}</div>
           </div>
         ),
         cell: ({ row }) => {
           const score = state.scores.find((itemScore) => itemScore.student_id === row.original.id && itemScore.node_id === item.id);
           const raw = score?.raw_score ?? null;
-          return (
+          const field = (
             <NumberCell
               row={row.index}
               col={index}
@@ -66,7 +124,17 @@ export function CategoryPage() {
               readOnly={item.is_locked || derived || Boolean(state.nodes.find((node) => node.id === item.parent_id)?.is_locked)}
               over={raw !== null && raw > item.max_score}
               onCommit={(value, mark) => void state.setScore(row.original.id, item.id, value, mark)}
+              onPasteBlock={(table) => void pasteScores(row.index, index, table)}
+              onCopyBlock={() => copyBlock(row.index, index)}
             />
+          );
+          if (!recitation) return field;
+          return (
+            <div className="space-y-1 py-1 text-center">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-muted">Points</div>
+              {field}
+              <div className="text-[11px] text-muted">Grade <EquivalentValue value={recitationGrades.get(row.original.id)} /></div>
+            </div>
           );
         },
       });
@@ -98,7 +166,7 @@ export function CategoryPage() {
       });
     }
     return base;
-  }, [items, equivalents, state, classId, scaleRanges, categoryId]);
+  }, [items, equivalents, state, classId, scaleRanges, categoryId, students]);
 
   if (!category) return <p className="p-6">This category is not in the open class.</p>;
 
@@ -120,6 +188,19 @@ export function CategoryPage() {
             <input type="checkbox" checked={showDropped} onChange={(event) => setShowDropped(event.target.checked)} />
             Dropped
           </label>
+          <Button onClick={() => void copySheet()}>{copied ? 'Copied' : 'Copy scores'}</Button>
+          <Button onClick={() => fileRef.current?.click()}>Paste from file</Button>
+          <input
+            ref={fileRef}
+            className="hidden"
+            type="file"
+            accept=".csv,.txt,.tsv,text/csv,text/plain"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              event.target.value = '';
+              if (file) void pasteFile(file);
+            }}
+          />
         </div>
       </div>
       {mode === 'GROUPS' && groups.length > 0 ? (
@@ -138,10 +219,24 @@ export function CategoryPage() {
           })}
         </section>
       ) : null}
-      <p className="text-xs text-muted">Arrow keys, Enter, and Tab move across cells. Attendance and recitation columns are filled from their own pages.</p>
+      <p className="text-xs text-muted">
+        {items.some((item) => item.component_subtype === 'RECITATION')
+          ? 'Recitation points are the total for this grading period, from the meetings included for the period and any additional point columns. The grade under each total is computed from those points and counts in this category. Other scores can be pasted from Excel, a CSV, or a text file.'
+          : 'Arrow keys, Enter, and Tab move across cells. Paste a column from Excel, a CSV, or a text file with one score on each line, starting at the selected cell. Copy scores sends the sheet to the clipboard. Attendance and recitation columns are filled from their own pages.'}
+      </p>
       <DataGrid data={students} columns={columns} getRowId={(row) => row.id} empty="Add students before entering scores." rowClassName={(row) => row.status === 'DROPPED' ? 'row-dropped' : ''} />
     </div>
   );
+}
+
+function scoreText(raw: number | null | undefined, mark: string | undefined): string {
+  if (mark) return mark;
+  return raw == null ? '' : String(raw);
+}
+
+function canEditScore(item: GradeNode, nodes: GradeNode[]): boolean {
+  if (item.component_subtype === 'ATTENDANCE' || item.component_subtype === 'RECITATION' || item.is_locked) return false;
+  return !nodes.find((node) => node.id === item.parent_id)?.is_locked;
 }
 
 function shareLabel(

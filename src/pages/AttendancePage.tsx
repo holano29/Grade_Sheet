@@ -7,6 +7,7 @@ import { useGradeStore } from '../store/useGradeStore';
 import { DataGrid } from '../components/grids/DataGrid';
 import { StatusCell } from '../components/grids/cells';
 import { Button, Field, Modal, controlClass } from '../components/ui';
+import { PeriodMeetingsModal } from '../components/PeriodMeetingsModal';
 import type { AttendanceLegend, RosterEntry, ScheduleSlot } from '../types';
 
 export function AttendancePage() {
@@ -15,6 +16,7 @@ export function AttendancePage() {
   const [open, setOpen] = useState(false);
   const [editingSchedule, setEditingSchedule] = useState(false);
   const [editingLegends, setEditingLegends] = useState(false);
+  const [editingPeriods, setEditingPeriods] = useState(false);
   const students = [...state.roster].filter((student) => showDropped || student.status === 'ACTIVE').sort((a, b) => studentLabel(a).localeCompare(studentLabel(b)));
   const sessions = [...state.sessions].sort((a, b) => a.session_date.localeCompare(b.session_date) || (a.session_type === 'REGULAR' ? -1 : 1));
   const start = state.classRecord?.start_date ?? sessions[0]?.session_date ?? todayIso();
@@ -45,23 +47,28 @@ export function AttendancePage() {
                 <div>{weekdayLabel(session.session_date)}</div>
                 <div className="font-normal">{when} · {session.hours}h</div>
                 <div className="font-normal">{session.room || 'No room'}{session.session_type === 'MAKE_UP' ? ` · Make-up${session.topic_note ? ` · ${session.topic_note}` : ''}` : ''}</div>
-                <div className="mt-1 flex justify-center gap-1">
-                  <button type="button" onClick={() => void state.toggleSessionLock(session.id)}>{session.is_locked ? 'Locked' : 'Lock'}</button>
+                <div className="mt-1 flex justify-center">
+                  <button type="button" className="lock-toggle" aria-label={session.is_locked ? 'Unlock meeting' : 'Lock meeting'} aria-pressed={session.is_locked} onClick={() => void state.toggleSessionLock(session.id)}>{session.is_locked ? '🔒' : '🔓'}</button>
                   {session.session_type === 'MAKE_UP' ? <button type="button" onClick={() => void state.removeSession(session.id)}>Remove</button> : null}
                 </div>
               </div>
             ),
-            cell: ({ row }: { row: { original: RosterEntry; index: number } }) => (
-              <StatusCell
-                row={row.index}
-                col={columnIndex}
-                legends={legends}
-                hours={session.hours}
-                readOnly={session.is_locked}
-                status={state.attendance.find((record) => record.session_id === session.id && record.student_id === row.original.id)?.status ?? null}
-                onChange={(status) => void state.setAttendance(session.id, row.original.id, status)}
-              />
-            ),
+            cell: ({ row }: { row: { original: RosterEntry; index: number } }) => {
+              const recordLocked = state.attendanceLocks.some((lock) => lock.session_id === session.id && lock.student_id === row.original.id);
+              return (
+                <StatusCell
+                  row={row.index}
+                  col={columnIndex}
+                  legends={legends}
+                  hours={session.hours}
+                  readOnly={session.is_locked}
+                  recordLocked={recordLocked}
+                  status={state.attendance.find((record) => record.session_id === session.id && record.student_id === row.original.id)?.status ?? null}
+                  onChange={(status) => void state.setAttendance(session.id, row.original.id, status)}
+                  onToggleLock={() => void state.toggleAttendanceLock(session.id, row.original.id)}
+                />
+              );
+            },
           };
         }),
       });
@@ -120,10 +127,12 @@ export function AttendancePage() {
           <p className="max-w-3xl text-sm text-muted">
             Each meeting is worth its scheduled hours. Click a cell to cycle marks, or press P, L, A, E, or 1–9 for L1–L9.
             A mark that removes at least as many hours as the meeting lasts counts as absent. On a 2-hour class, L2 removes 2 hours.
+            This sheet lists the whole semester. A grading period’s attendance and recitation use only the meetings included for that period.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
           <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={showDropped} onChange={(event) => setShowDropped(event.target.checked)} /> Dropped</label>
+          <Button onClick={() => setEditingPeriods(true)}>Period meetings</Button>
           <Button onClick={() => setEditingSchedule(true)}>Meeting times</Button>
           <Button onClick={() => setEditingLegends(true)}>Edit marks</Button>
           <Button variant="primary" onClick={() => setOpen(true)}>+ Add make-up / special class</Button>
@@ -133,6 +142,7 @@ export function AttendancePage() {
       <MakeupModal open={open} onClose={() => setOpen(false)} />
       <ScheduleModal open={editingSchedule} onClose={() => setEditingSchedule(false)} />
       <LegendModal open={editingLegends} onClose={() => setEditingLegends(false)} />
+      <PeriodMeetingsModal open={editingPeriods} onClose={() => setEditingPeriods(false)} />
     </div>
   );
 }

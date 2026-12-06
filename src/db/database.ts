@@ -1,6 +1,6 @@
 import schemaSql from './schema.sql?raw';
 import { defaultLegends, syncDerivedScores } from '../engine/gradeCalculator';
-import { generateRegularDates, maxMeetingHours, parseSchedule, parseSlots, slotForDate, slotTiming, sortSlots } from '../engine/scheduleGenerator';
+import { defaultPeriodForSessions, generateRegularDates, maxMeetingHours, parseSchedule, parseSlots, slotForDate, slotTiming, sortSlots, weekLabel } from '../engine/scheduleGenerator';
 import { evenPercents, uid } from '../lib/format';
 import type {
   AcademicTerm,
@@ -18,6 +18,8 @@ import type {
   GradeScaleRange,
   ImportResult,
   NewClassInput,
+  RecitationColumn,
+  RecitationExtraPoint,
   RecitationRecord,
   ReferenceData,
   RosterEntry,
@@ -289,6 +291,34 @@ async function migrateAttendanceModel(): Promise<void> {
   await ensureColumn('grade_nodes', 'contribution_mode', `ALTER TABLE grade_nodes ADD COLUMN contribution_mode TEXT NOT NULL DEFAULT 'CUSTOM'`);
   await ensureColumn('grade_nodes', 'group_id', 'ALTER TABLE grade_nodes ADD COLUMN group_id TEXT');
   await ensureColumn('classes', 'signatories', `ALTER TABLE classes ADD COLUMN signatories TEXT NOT NULL DEFAULT '[]'`);
+  await ensureColumn('classes', 'session_periods_ready', 'ALTER TABLE classes ADD COLUMN session_periods_ready INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('academic_years', 'archived', 'ALTER TABLE academic_years ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('classes', 'archived', 'ALTER TABLE classes ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
+  await ensureColumn('class_sessions', 'grading_period_id', 'ALTER TABLE class_sessions ADD COLUMN grading_period_id TEXT');
+  await run(`CREATE TABLE IF NOT EXISTS recitation_columns (
+    id TEXT PRIMARY KEY,
+    class_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    grading_period_id TEXT,
+    order_index INTEGER NOT NULL DEFAULT 0,
+    FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
+  )`);
+  await run(`CREATE TABLE IF NOT EXISTS recitation_extra_points (
+    column_id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    points REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (column_id, student_id),
+    FOREIGN KEY (column_id) REFERENCES recitation_columns(id) ON DELETE CASCADE,
+    FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+  )`);
+  await run(`CREATE TABLE IF NOT EXISTS record_locks (
+    class_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    student_id TEXT NOT NULL,
+    PRIMARY KEY (kind, record_id, student_id),
+    FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
+  )`);
   await run(`CREATE TABLE IF NOT EXISTS component_groups (
     id TEXT PRIMARY KEY,
     category_id TEXT NOT NULL,
@@ -310,6 +340,7 @@ export function initDatabase(): Promise<void> {
       await seedIfEmpty({ select, run, transaction });
       await migrateOfferings();
       await ensureGradingPeriods();
+      await assignUnsetSessionPeriods();
     })().catch((error) => {
       opening = null;
       throw error;
@@ -340,6 +371,7 @@ function mapYear(row: Record<string, unknown>): AcademicYear {
     id: text(row.id),
     name: text(row.name),
     is_active: flag(row.is_active),
+    archived: flag(row.archived),
     created_at: text(row.created_at),
   };
 }
@@ -377,6 +409,7 @@ function mapClass(row: Record<string, unknown>): ClassRecord {
     instructor_id: maybe(row.instructor_id),
     transmutation_group_id: maybe(row.transmutation_group_id),
     signatories: parseSignatories(row.signatories),
+    archived: flag(row.archived),
   };
 }
 
@@ -465,6 +498,17 @@ function mapSession(row: Record<string, unknown>): ClassSession {
     end_time: text(row.end_time),
     room: text(row.room),
     hours: roleHours > 0 ? roleHours : 1,
+    grading_period_id: maybe(row.grading_period_id),
+  };
+}
+
+function mapRecitationColumn(row: Record<string, unknown>): RecitationColumn {
+  return {
+    id: text(row.id),
+    class_id: text(row.class_id),
+    title: text(row.title),
+    grading_period_id: maybe(row.grading_period_id),
+    order_index: num(row.order_index),
   };
 }
 
@@ -632,6 +676,14 @@ export async function loadClassBundle(classId: string): Promise<ClassBundle | nu
     [classId],
   );
   const legendRows = await rows('SELECT * FROM attendance_legends WHERE class_id = ? ORDER BY sort_order, code', [classId]);
+  const columnRows = await rows('SELECT * FROM recitation_columns WHERE class_id = ? ORDER BY order_index', [classId]);
+  const extraRows = await rows(
+    `SELECT recitation_extra_points.* FROM recitation_extra_points
+     JOIN recitation_columns ON recitation_columns.id = recitation_extra_points.column_id
+     WHERE recitation_columns.class_id = ?`,
+    [classId],
+  );
+  const lockRows = await rows('SELECT kind, record_id, student_id FROM record_locks WHERE class_id = ?', [classId]);
   return {
     cls,
     term,
@@ -661,6 +713,15 @@ export async function loadClassBundle(classId: string): Promise<ClassBundle | nu
       student_id: text(row.student_id),
       points: num(row.points),
     })),
+    recitationColumns: columnRows.map(mapRecitationColumn),
+    recitationExtras: extraRows.map((row) => ({
+      column_id: text(row.column_id),
+      student_id: text(row.student_id),
+      points: num(row.points),
+    })),
+    attendanceLocks: lockRows.filter((row) => text(row.kind) === 'attendance').map((row) => ({ session_id: text(row.record_id), student_id: text(row.student_id) })),
+    recitationLocks: lockRows.filter((row) => text(row.kind) === 'recitation').map((row) => ({ session_id: text(row.record_id), student_id: text(row.student_id) })),
+    extraLocks: lockRows.filter((row) => text(row.kind) === 'extra').map((row) => ({ column_id: text(row.record_id), student_id: text(row.student_id) })),
     legends: legendRows.map(mapLegend),
   };
 }
@@ -696,8 +757,8 @@ async function insertNode(node: GradeNode): Promise<void> {
 async function insertSession(session: ClassSession): Promise<void> {
   await run(
     `INSERT INTO class_sessions (
-      id, class_id, session_date, session_type, topic_note, is_locked, start_time, end_time, room, hours
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, class_id, session_date, session_type, topic_note, is_locked, start_time, end_time, room, hours, grading_period_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       session.id,
       session.class_id,
@@ -709,6 +770,7 @@ async function insertSession(session: ClassSession): Promise<void> {
       session.end_time || '',
       session.room || '',
       session.hours > 0 ? session.hours : 1,
+      session.grading_period_id ?? null,
     ],
   );
 }
@@ -786,6 +848,8 @@ export async function healSessions(classId: string): Promise<void> {
         update.id,
       ]);
     }
+    const readyRow = await rows('SELECT session_periods_ready, start_date FROM classes WHERE id = ?', [classId]);
+    const periodsReady = num(readyRow[0]?.session_periods_ready) === 1;
     for (const date of additions) {
       await insertSession({
         id: uid(),
@@ -794,6 +858,7 @@ export async function healSessions(classId: string): Promise<void> {
         session_type: 'REGULAR',
         topic_note: '',
         is_locked: false,
+        grading_period_id: periodsReady ? await periodForNewMeeting(classId, text(readyRow[0]?.start_date), date) : null,
         ...slotTiming(slotForDate(cls.slots, date)),
       });
     }
@@ -803,7 +868,17 @@ export async function healSessions(classId: string): Promise<void> {
 export async function refreshDerived(classId: string): Promise<void> {
   const bundle = await loadClassBundle(classId);
   if (!bundle) return;
-  const scores = syncDerivedScores(bundle.roster, bundle.nodes, bundle.attendance, bundle.recitation, bundle.scores, bundle.sessions, bundle.legends);
+  const scores = syncDerivedScores(
+    bundle.roster,
+    bundle.nodes,
+    bundle.attendance,
+    bundle.recitation,
+    bundle.scores,
+    bundle.sessions,
+    bundle.legends,
+    bundle.recitationColumns,
+    bundle.recitationExtras,
+  );
   await replaceDerivedScores(bundle.nodes, scores);
 }
 
@@ -830,6 +905,7 @@ export async function createYear(name: string): Promise<AcademicYear> {
     id: uid(),
     name,
     is_active: num(count[0]?.c) === 0,
+    archived: false,
     created_at: new Date().toISOString(),
   };
   await run('INSERT INTO academic_years (id, name, is_active, created_at) VALUES (?, ?, ?, ?)', [
@@ -843,6 +919,26 @@ export async function createYear(name: string): Promise<AcademicYear> {
 
 export async function deleteYear(id: string): Promise<void> {
   await run('DELETE FROM academic_years WHERE id = ?', [id]);
+}
+
+export async function setYearArchived(id: string, archived: boolean): Promise<void> {
+  await transaction(async () => {
+    await run('UPDATE academic_years SET archived = ? WHERE id = ?', [archived ? 1 : 0, id]);
+    if (archived) {
+      const active = await rows('SELECT id FROM academic_years WHERE id = ? AND is_active = 1', [id]);
+      if (!active.length) return;
+      await run('UPDATE academic_years SET is_active = 0 WHERE id = ?', [id]);
+      const next = await rows('SELECT id FROM academic_years WHERE archived = 0 ORDER BY name LIMIT 1');
+      if (next[0]) await run('UPDATE academic_years SET is_active = 1 WHERE id = ?', [text(next[0].id)]);
+      return;
+    }
+    const active = await rows('SELECT id FROM academic_years WHERE is_active = 1 AND archived = 0 LIMIT 1');
+    if (!active.length) await run('UPDATE academic_years SET is_active = 1 WHERE id = ?', [id]);
+  });
+}
+
+export async function setClassArchived(id: string, archived: boolean): Promise<void> {
+  await run('UPDATE classes SET archived = ? WHERE id = ?', [archived ? 1 : 0, id]);
 }
 
 export async function setActiveYear(id: string): Promise<void> {
@@ -961,6 +1057,7 @@ export async function createClass(input: NewClassInput, tableId: string | null):
         session_type: 'REGULAR',
         topic_note: '',
         is_locked: false,
+        grading_period_id: null,
         ...slotTiming(slotForDate(slots, date)),
       });
     }
@@ -972,6 +1069,7 @@ export async function createClass(input: NewClassInput, tableId: string | null):
     await applyGradingPeriodTemplate(classId, input.grading_period_count);
     await copyCategoriesAcrossPeriods(classId);
   }
+  await assignUnsetSessionPeriods(classId);
   return classId;
 }
 
@@ -1126,6 +1224,9 @@ export async function updateClass(cls: ClassRecord): Promise<void> {
 }
 
 async function purgeClass(id: string): Promise<void> {
+  await run('DELETE FROM record_locks WHERE class_id = ?', [id]);
+  await run('DELETE FROM recitation_extra_points WHERE column_id IN (SELECT id FROM recitation_columns WHERE class_id = ?)', [id]);
+  await run('DELETE FROM recitation_columns WHERE class_id = ?', [id]);
   await run('DELETE FROM attendance_records WHERE session_id IN (SELECT id FROM class_sessions WHERE class_id = ?)', [id]);
   await run('DELETE FROM recitation_records WHERE session_id IN (SELECT id FROM class_sessions WHERE class_id = ?)', [id]);
   await run('DELETE FROM class_sessions WHERE class_id = ?', [id]);
@@ -1184,6 +1285,7 @@ export async function setEnrollment(classId: string, studentId: string, status: 
 }
 
 export async function removeEnrollment(classId: string, studentId: string): Promise<void> {
+  await run('DELETE FROM record_locks WHERE class_id = ? AND student_id = ?', [classId, studentId]);
   await run('DELETE FROM class_enrollments WHERE class_id = ? AND student_id = ?', [classId, studentId]);
 }
 
@@ -1308,6 +1410,48 @@ export async function listGradingPeriods(classId: string): Promise<GradingPeriod
   return (await rows('SELECT * FROM grading_periods WHERE class_id = ? ORDER BY order_index', [classId])).map(mapPeriod);
 }
 
+async function periodForNewMeeting(classId: string, startDate: string, date: string): Promise<string | null> {
+  const periods = await listGradingPeriods(classId);
+  if (periods.length === 1) return periods[0]?.id ?? null;
+  const label = weekLabel(startDate, date);
+  const tagged = await rows('SELECT session_date, grading_period_id FROM class_sessions WHERE class_id = ? AND grading_period_id IS NOT NULL', [classId]);
+  const match = tagged.find((row) => weekLabel(startDate, text(row.session_date)) === label);
+  return match ? text(match.grading_period_id) : null;
+}
+
+export async function assignUnsetSessionPeriods(classId?: string): Promise<void> {
+  const classes = classId
+    ? await rows('SELECT id, start_date, session_periods_ready FROM classes WHERE id = ?', [classId])
+    : await rows('SELECT id, start_date, session_periods_ready FROM classes');
+  for (const row of classes) {
+    if (num(row.session_periods_ready) === 1) continue;
+    const currentId = text(row.id);
+    const tagged = await rows('SELECT id FROM class_sessions WHERE class_id = ? AND grading_period_id IS NOT NULL LIMIT 1', [currentId]);
+    if (tagged[0]) {
+      await run('UPDATE classes SET session_periods_ready = 1 WHERE id = ?', [currentId]);
+      continue;
+    }
+    const sessions = await rows('SELECT id, session_date FROM class_sessions WHERE class_id = ?', [currentId]);
+    if (!sessions.length) {
+      await run('UPDATE classes SET session_periods_ready = 1 WHERE id = ?', [currentId]);
+      continue;
+    }
+    const periods = await listGradingPeriods(currentId);
+    const plan = defaultPeriodForSessions(
+      sessions.map((session) => ({ id: text(session.id), session_date: text(session.session_date) })),
+      periods,
+      text(row.start_date),
+    );
+    await transaction(async () => {
+      for (const session of sessions) {
+        await run('UPDATE class_sessions SET grading_period_id = ? WHERE id = ?', [plan[text(session.id)] ?? null, text(session.id)]);
+      }
+      await run('UPDATE classes SET session_periods_ready = 1 WHERE id = ?', [currentId]);
+    });
+    await refreshDerived(currentId);
+  }
+}
+
 export async function ensureGradingPeriods(classId?: string): Promise<void> {
   const classes = classId ? [{ id: classId }] : await rows('SELECT id FROM classes');
   for (const cls of classes) {
@@ -1389,6 +1533,8 @@ export async function deleteGradingPeriod(id: string): Promise<void> {
   const home = existing.find((period) => period.id !== id) ?? existing[0];
   await transaction(async () => {
     await run('UPDATE grade_nodes SET grading_period_id = ? WHERE grading_period_id = ?', [home.id, id]);
+    await run('UPDATE class_sessions SET grading_period_id = ? WHERE grading_period_id = ?', [home.id, id]);
+    await run('UPDATE recitation_columns SET grading_period_id = ? WHERE grading_period_id = ?', [home.id, id]);
     await run('DELETE FROM grading_periods WHERE id = ?', [id]);
   });
 }
@@ -1423,16 +1569,76 @@ export async function writeRecitation(sessionId: string, studentId: string, poin
   );
 }
 
+export async function insertRecitationColumn(column: RecitationColumn): Promise<void> {
+  await run(
+    'INSERT INTO recitation_columns (id, class_id, title, grading_period_id, order_index) VALUES (?, ?, ?, ?, ?)',
+    [column.id, column.class_id, column.title, column.grading_period_id, column.order_index],
+  );
+}
+
+export async function renameRecitationColumn(id: string, title: string): Promise<void> {
+  await run('UPDATE recitation_columns SET title = ? WHERE id = ?', [title, id]);
+}
+
+export async function deleteRecitationColumn(id: string): Promise<void> {
+  await transaction(async () => {
+    await run('DELETE FROM record_locks WHERE kind = ? AND record_id = ?', ['extra', id]);
+    await run('DELETE FROM recitation_extra_points WHERE column_id = ?', [id]);
+    await run('DELETE FROM recitation_columns WHERE id = ?', [id]);
+  });
+}
+
+export async function setRecitationColumnPeriods(updates: { id: string; grading_period_id: string | null }[]): Promise<void> {
+  await transaction(async () => {
+    for (const update of updates) {
+      await run('UPDATE recitation_columns SET grading_period_id = ? WHERE id = ?', [update.grading_period_id, update.id]);
+    }
+  });
+}
+
+export async function writeExtraRecitation(columnId: string, studentId: string, points: number | null): Promise<void> {
+  if (points === null) {
+    await run('DELETE FROM recitation_extra_points WHERE column_id = ? AND student_id = ?', [columnId, studentId]);
+    return;
+  }
+  await run(
+    `INSERT INTO recitation_extra_points (column_id, student_id, points) VALUES (?, ?, ?)
+     ON CONFLICT(column_id, student_id) DO UPDATE SET points = excluded.points`,
+    [columnId, studentId, points],
+  );
+}
+
 export async function addSession(session: ClassSession): Promise<void> {
   await insertSession(session);
 }
 
 export async function deleteSession(id: string): Promise<void> {
+  await run('DELETE FROM record_locks WHERE record_id = ? AND kind IN (?, ?)', [id, 'attendance', 'recitation']);
   await run('DELETE FROM class_sessions WHERE id = ?', [id]);
+}
+
+export async function setRecordLock(classId: string, kind: 'attendance' | 'recitation' | 'extra', recordId: string, studentId: string, locked: boolean): Promise<void> {
+  if (locked) {
+    await run(
+      `INSERT INTO record_locks (class_id, kind, record_id, student_id) VALUES (?, ?, ?, ?)
+       ON CONFLICT(kind, record_id, student_id) DO NOTHING`,
+      [classId, kind, recordId, studentId],
+    );
+    return;
+  }
+  await run('DELETE FROM record_locks WHERE kind = ? AND record_id = ? AND student_id = ?', [kind, recordId, studentId]);
 }
 
 export async function setSessionLock(id: string, locked: boolean): Promise<void> {
   await run('UPDATE class_sessions SET is_locked = ? WHERE id = ?', [locked ? 1 : 0, id]);
+}
+
+export async function setSessionPeriods(updates: { id: string; grading_period_id: string | null }[]): Promise<void> {
+  await transaction(async () => {
+    for (const update of updates) {
+      await run('UPDATE class_sessions SET grading_period_id = ? WHERE id = ?', [update.grading_period_id, update.id]);
+    }
+  });
 }
 
 export async function replaceClassSlice(
@@ -1445,6 +1651,11 @@ export async function replaceClassSlice(
     recitation: RecitationRecord[];
     legends: AttendanceLegend[];
     componentGroups?: ComponentGroup[];
+    recitationColumns?: RecitationColumn[];
+    recitationExtras?: RecitationExtraPoint[];
+    attendanceLocks?: { session_id: string; student_id: string }[];
+    recitationLocks?: { session_id: string; student_id: string }[];
+    extraLocks?: { column_id: string; student_id: string }[];
   },
 ): Promise<void> {
   const keptGroups = slice.componentGroups ?? (await rows(
@@ -1486,6 +1697,30 @@ export async function replaceClassSlice(
         record.student_id,
         record.points,
       ]);
+    }
+    if (slice.recitationColumns) {
+      await run('DELETE FROM recitation_extra_points WHERE column_id IN (SELECT id FROM recitation_columns WHERE class_id = ?)', [classId]);
+      await run('DELETE FROM recitation_columns WHERE class_id = ?', [classId]);
+      for (const column of slice.recitationColumns) await insertRecitationColumn({ ...column, class_id: classId });
+      for (const point of slice.recitationExtras ?? []) {
+        await run('INSERT INTO recitation_extra_points (column_id, student_id, points) VALUES (?, ?, ?)', [
+          point.column_id,
+          point.student_id,
+          point.points,
+        ]);
+      }
+    }
+    if (slice.attendanceLocks && slice.recitationLocks && slice.extraLocks) {
+      await run('DELETE FROM record_locks WHERE class_id = ?', [classId]);
+      for (const lock of slice.attendanceLocks) {
+        await run('INSERT INTO record_locks (class_id, kind, record_id, student_id) VALUES (?, ?, ?, ?)', [classId, 'attendance', lock.session_id, lock.student_id]);
+      }
+      for (const lock of slice.recitationLocks) {
+        await run('INSERT INTO record_locks (class_id, kind, record_id, student_id) VALUES (?, ?, ?, ?)', [classId, 'recitation', lock.session_id, lock.student_id]);
+      }
+      for (const lock of slice.extraLocks) {
+        await run('INSERT INTO record_locks (class_id, kind, record_id, student_id) VALUES (?, ?, ?, ?)', [classId, 'extra', lock.column_id, lock.student_id]);
+      }
     }
     await run('DELETE FROM attendance_legends WHERE class_id = ?', [classId]);
     for (const legend of slice.legends) await insertLegend({ ...legend, class_id: classId });
@@ -1613,6 +1848,9 @@ export interface BackupFile {
   sessions: ClassSession[];
   attendance: AttendanceRecord[];
   recitation: RecitationRecord[];
+  recitationColumns?: RecitationColumn[];
+  recitationExtras?: RecitationExtraPoint[];
+  recordLocks?: { class_id: string; kind: 'attendance' | 'recitation' | 'extra'; record_id: string; student_id: string }[];
   legends?: AttendanceLegend[];
   periods?: GradingPeriod[];
   componentGroups?: ComponentGroup[];
@@ -1639,6 +1877,18 @@ export async function exportBackup(): Promise<BackupFile> {
     student_id: text(row.student_id),
     points: num(row.points),
   }));
+  const recitationColumns = (await rows('SELECT * FROM recitation_columns ORDER BY order_index')).map(mapRecitationColumn);
+  const recitationExtras = (await rows('SELECT * FROM recitation_extra_points')).map((row) => ({
+    column_id: text(row.column_id),
+    student_id: text(row.student_id),
+    points: num(row.points),
+  }));
+  const recordLocks = (await rows('SELECT * FROM record_locks')).map((row) => ({
+    class_id: text(row.class_id),
+    kind: text(row.kind) === 'recitation' || text(row.kind) === 'extra' ? text(row.kind) as 'recitation' | 'extra' : 'attendance' as const,
+    record_id: text(row.record_id),
+    student_id: text(row.student_id),
+  }));
   const legends = (await rows('SELECT * FROM attendance_legends ORDER BY sort_order')).map(mapLegend);
   const periods = (await rows('SELECT * FROM grading_periods ORDER BY order_index')).map(mapPeriod);
   const componentGroups = (await rows('SELECT * FROM component_groups ORDER BY order_index')).map(mapComponentGroup);
@@ -1653,6 +1903,9 @@ export async function exportBackup(): Promise<BackupFile> {
     sessions,
     attendance,
     recitation,
+    recitationColumns,
+    recitationExtras,
+    recordLocks,
     legends,
     periods,
     componentGroups,
@@ -1665,6 +1918,9 @@ export async function importBackup(backup: BackupFile): Promise<void> {
   try {
     await transaction(async () => {
       for (const table of [
+        'record_locks',
+        'recitation_extra_points',
+        'recitation_columns',
         'recitation_records',
         'attendance_records',
         'attendance_legends',
@@ -1719,10 +1975,11 @@ export async function importBackup(backup: BackupFile): Promise<void> {
         await run('INSERT INTO instructors (id, name) VALUES (?, ?)', [instructor.id, instructor.name]);
       }
       for (const year of backup.reference.years) {
-        await run('INSERT INTO academic_years (id, name, is_active, created_at) VALUES (?, ?, ?, ?)', [
+        await run('INSERT INTO academic_years (id, name, is_active, archived, created_at) VALUES (?, ?, ?, ?, ?)', [
           year.id,
           year.name,
           year.is_active ? 1 : 0,
+          year.archived ? 1 : 0,
           year.created_at || new Date().toISOString(),
         ]);
       }
@@ -1790,8 +2047,8 @@ export async function importBackup(backup: BackupFile): Promise<void> {
         await run(
           `INSERT INTO classes (
             id, term_id, subject_code, subject_title, section, schedule_days, schedule_slots, start_date, end_date, active_grade_scale_id,
-            course_id, program_id, year_section_id, instructor_id, transmutation_group_id, signatories
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            course_id, program_id, year_section_id, instructor_id, transmutation_group_id, signatories, archived
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             cls.id,
             cls.term_id,
@@ -1809,6 +2066,7 @@ export async function importBackup(backup: BackupFile): Promise<void> {
             cls.instructor_id ?? null,
             cls.transmutation_group_id ?? null,
             JSON.stringify(cls.signatories ?? []),
+            cls.archived ? 1 : 0,
           ],
         );
       }
@@ -1862,12 +2120,29 @@ export async function importBackup(backup: BackupFile): Promise<void> {
           record.points,
         ]);
       }
+      for (const column of backup.recitationColumns ?? []) await insertRecitationColumn(column);
+      for (const point of backup.recitationExtras ?? []) {
+        await run('INSERT INTO recitation_extra_points (column_id, student_id, points) VALUES (?, ?, ?)', [
+          point.column_id,
+          point.student_id,
+          point.points,
+        ]);
+      }
+      for (const lock of backup.recordLocks ?? []) {
+        await run('INSERT INTO record_locks (class_id, kind, record_id, student_id) VALUES (?, ?, ?, ?)', [
+          lock.class_id,
+          lock.kind,
+          lock.record_id,
+          lock.student_id,
+        ]);
+      }
     });
   } finally {
     await run('PRAGMA foreign_keys = ON');
   }
   await migrateOfferings();
   await ensureGradingPeriods();
+  await assignUnsetSessionPeriods();
 }
 
 async function setSettingInside(key: string, value: string) {

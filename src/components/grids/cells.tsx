@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { meetingCredit } from '../../engine/gradeCalculator';
+import { parseScoreTable } from '../../lib/scoreClipboard';
 import type { AttendanceLegend, AttendanceStatus } from '../../types';
 import { focusNeighbor } from './DataGrid';
 
@@ -11,6 +12,8 @@ export function NumberCell({
   readOnly,
   over,
   onCommit,
+  onPasteBlock,
+  onCopyBlock,
 }: {
   value: number | null;
   mark?: string;
@@ -19,6 +22,8 @@ export function NumberCell({
   readOnly?: boolean;
   over?: boolean;
   onCommit: (value: number | null, mark?: string) => void;
+  onPasteBlock?: (table: string[][]) => void;
+  onCopyBlock?: () => string;
 }) {
   const shown = mark || (value === null ? '' : String(value));
   const [draft, setDraft] = useState(shown);
@@ -49,6 +54,24 @@ export function NumberCell({
       value={draft}
       onChange={(event) => setDraft(event.target.value)}
       onBlur={() => commit()}
+      onPaste={(event) => {
+        if (readOnly || !onPasteBlock) return;
+        const text = event.clipboardData.getData('text/plain');
+        const table = parseScoreTable(text);
+        const block = table.length > 1 || (table[0]?.length ?? 0) > 1;
+        if (!block) return;
+        event.preventDefault();
+        onPasteBlock(table);
+      }}
+      onCopy={(event) => {
+        if (!onCopyBlock) return;
+        const input = event.currentTarget;
+        const partial = input.selectionStart !== input.selectionEnd
+          && !(input.selectionStart === 0 && input.selectionEnd === input.value.length);
+        if (partial) return;
+        event.preventDefault();
+        event.clipboardData.setData('text/plain', onCopyBlock());
+      }}
       onKeyDown={(event) => {
         if (!['ArrowRight', 'ArrowLeft', 'ArrowDown', 'ArrowUp', 'Enter', 'Tab'].includes(event.key)) return;
         commit();
@@ -77,7 +100,9 @@ export function StatusCell({
   row,
   col,
   readOnly,
+  recordLocked = false,
   onChange,
+  onToggleLock,
 }: {
   status: AttendanceStatus | null;
   legends: AttendanceLegend[];
@@ -85,7 +110,9 @@ export function StatusCell({
   row: number;
   col: number;
   readOnly?: boolean;
+  recordLocked?: boolean;
   onChange: (status: AttendanceStatus | null) => void;
+  onToggleLock?: () => void;
 }) {
   const ordered = [...legends].sort((a, b) => a.sort_order - b.sort_order || a.code.localeCompare(b.code));
   const legend = ordered.find((item) => item.code === status);
@@ -100,42 +127,65 @@ export function StatusCell({
         : legend.hours_deducted < 0
           ? `${legend.label}: the whole meeting is missed`
           : `${legend.label}: removes ${legend.hours_deducted}h from ${hours}h`;
+  const locked = Boolean(readOnly || recordLocked);
   return (
-    <button
-      type="button"
-      data-cell={`${row}:${col}`}
-      title={title}
-      className={`status-cell status-${toneOf(status, ordered, hours)}`}
-      aria-label={status ? `Attendance ${status}` : 'Unmarked attendance'}
-      onClick={() => {
-        if (readOnly || ordered.length === 0) return;
-        const index = status ? ordered.findIndex((item) => item.code === status) : -1;
-        onChange(ordered[(index + 1) % ordered.length]?.code ?? 'P');
-      }}
-      onKeyDown={(event) => {
-        if (readOnly) {
+    <div className="flex items-center gap-1 pr-1">
+      <button
+        type="button"
+        data-cell={`${row}:${col}`}
+        title={title}
+        className={`status-cell status-${toneOf(status, ordered, hours)}`}
+        aria-label={status ? `Attendance ${status}` : 'Unmarked attendance'}
+        onClick={() => {
+          if (locked || ordered.length === 0) return;
+          const index = status ? ordered.findIndex((item) => item.code === status) : -1;
+          onChange(ordered[(index + 1) % ordered.length]?.code ?? 'P');
+        }}
+        onKeyDown={(event) => {
+          if (locked) {
+            if (focusNeighbor(event.currentTarget, event.key, event.shiftKey)) event.preventDefault();
+            return;
+          }
+          const key = event.key.toUpperCase();
+          const exact = ordered.find((item) => item.code === key);
+          const numbered = /^[1-9]$/.test(event.key) ? ordered.find((item) => item.code === `L${event.key}`) : undefined;
+          const chosen = exact ?? numbered;
+          if (chosen) {
+            event.preventDefault();
+            onChange(chosen.code);
+            focusNeighbor(event.currentTarget, 'ArrowDown', false);
+            return;
+          }
+          if (event.key === 'Backspace' || event.key === 'Delete') {
+            event.preventDefault();
+            onChange(null);
+            return;
+          }
           if (focusNeighbor(event.currentTarget, event.key, event.shiftKey)) event.preventDefault();
-          return;
-        }
-        const key = event.key.toUpperCase();
-        const exact = ordered.find((item) => item.code === key);
-        const numbered = /^[1-9]$/.test(event.key) ? ordered.find((item) => item.code === `L${event.key}`) : undefined;
-        const chosen = exact ?? numbered;
-        if (chosen) {
-          event.preventDefault();
-          onChange(chosen.code);
-          focusNeighbor(event.currentTarget, 'ArrowDown', false);
-          return;
-        }
-        if (event.key === 'Backspace' || event.key === 'Delete') {
-          event.preventDefault();
-          onChange(null);
-          return;
-        }
-        if (focusNeighbor(event.currentTarget, event.key, event.shiftKey)) event.preventDefault();
-      }}
-    >
-      {status ?? '·'}
-    </button>
+        }}
+      >
+        {status ?? '·'}
+      </button>
+      <select
+        className="legend-select"
+        aria-label="Attendance legend"
+        value={status ?? ''}
+        disabled={locked}
+        onChange={(event) => onChange(event.target.value || null)}
+      >
+        <option value="">Unmarked</option>
+        {ordered.map((item) => <option key={item.code} value={item.code}>{item.code} · {item.label}</option>)}
+      </select>
+      <button
+        type="button"
+        className="lock-toggle"
+        aria-label={recordLocked ? 'Unlock attendance record' : 'Lock attendance record'}
+        aria-pressed={recordLocked}
+        disabled={readOnly}
+        onClick={onToggleLock}
+      >
+        {recordLocked ? '🔒' : '🔓'}
+      </button>
+    </div>
   );
 }

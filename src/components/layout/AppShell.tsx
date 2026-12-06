@@ -1,14 +1,16 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { NavLink, Outlet, useMatch, useNavigate } from 'react-router-dom';
 import { useStore } from 'zustand';
-import { BookOpen, CalendarCheck, MessageSquare, Redo2, Settings, SlidersHorizontal, Table2, Undo2, Users } from 'lucide-react';
+import { Archive, BookOpen, CalendarCheck, MessageSquare, Redo2, Settings, SlidersHorizontal, Table2, Undo2, Users } from 'lucide-react';
 import { storageLabel } from '../../db/database';
-import { categoriesOf } from '../../engine/gradeCalculator';
+import { categoriesInPeriod, categoriesOf } from '../../engine/gradeCalculator';
 import { useGradeStore } from '../../store/useGradeStore';
 import { CategoryIcon } from '../CategoryIcon';
 import { Button } from '../ui';
 import { DarkModeToggle } from '../AppearanceControls';
 import { ExportModal } from './ExportModal';
+
+const PERIOD_MARKS = ['#9dc8ff', '#f3c56b', '#8ee0c2', '#f3a8c4', '#cbb8ff', '#8fd4ea'];
 
 export function AppShell() {
   const navigate = useNavigate();
@@ -64,7 +66,7 @@ export function AppShell() {
           <p className="text-[11px] uppercase tracking-[0.18em] text-sidebar-muted">Local grade book</p>
           <h1 className="font-display text-3xl leading-none">Grade Sheet</h1>
         </div>
-        <nav className="flex-1 space-y-1 overflow-auto px-3 py-4" onClick={() => setNavOpen(false)}>
+        <nav className="min-h-0 flex-1 space-y-1 overflow-auto px-3 py-4" onClick={() => setNavOpen(false)}>
           <SideLink to="/" icon={<BookOpen size={18} />} label="Classes" />
           {classId && state.classRecord ? (
             <>
@@ -72,20 +74,31 @@ export function AppShell() {
                 {state.classRecord.subject_code} · {state.classRecord.section}
               </p>
               <SideLink to={`/class/${classId}/overview`} icon={<Table2 size={18} />} label="Overview" />
-              {state.periods.length > 1 ? state.periods.map((period) => (
-                <div key={period.id}>
-                  <p className="px-3 pb-1 pt-3 text-[11px] uppercase tracking-[0.14em] text-sidebar-muted">{period.name} · {period.weight_percentage}%</p>
-                  {categories.filter((category) => category.grading_period_id === period.id).map((category) => (
-                    <SideLink
-                      key={category.id}
-                      to={`/class/${classId}/category/${category.id}`}
-                      label={category.title}
-                      end
-                      icon={<CategoryIcon name={category.icon} title={category.title} />}
-                    />
-                  ))}
-                </div>
-              )) : categories.map((category) => (
+              {state.periods.length ? state.periods.map((period, index) => {
+                const homeId = state.periods[0]?.id ?? period.id;
+                const groups = categoriesInPeriod(state.nodes, classId, period.id, homeId);
+                const mark = PERIOD_MARKS[index % PERIOD_MARKS.length];
+                return (
+                  <section key={period.id} className="mt-3 rounded-lg bg-white/[0.06] px-2 py-2" style={{ boxShadow: `inset 4px 0 0 ${mark}` }}>
+                    <div className="flex items-center gap-2 px-1.5 py-1">
+                      <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: mark }} />
+                      <span className="min-w-0 flex-1 truncate text-lg font-semibold leading-tight" style={{ color: mark }}>{period.name}</span>
+                      <span className="shrink-0 rounded-full px-2 py-0.5 text-xs font-semibold" style={{ background: mark, color: '#102033' }}>{period.weight_percentage}%</span>
+                    </div>
+                    <div className="ml-3 mt-1 space-y-0.5 border-l-2 pl-1.5" style={{ borderColor: mark }}>
+                      {groups.length ? groups.map((category) => (
+                        <SideLink
+                          key={category.id}
+                          to={`/class/${classId}/category/${category.id}`}
+                          label={category.title}
+                          end
+                          icon={<CategoryIcon name={category.icon} title={category.title} />}
+                        />
+                      )) : <p className="px-3 py-1.5 text-sm text-sidebar-muted">No component groups</p>}
+                    </div>
+                  </section>
+                );
+              }) : categories.map((category) => (
                 <SideLink
                   key={category.id}
                   to={`/class/${classId}/category/${category.id}`}
@@ -101,18 +114,24 @@ export function AppShell() {
             </>
           ) : (
             <div className="px-3 pt-4">
-              {state.classes.slice(0, 8).map((cls) => (
+              {state.classes.filter((cls) => {
+                if (cls.archived) return false;
+                const term = state.terms.find((item) => item.id === cls.term_id);
+                const year = state.years.find((item) => item.id === term?.academic_year_id);
+                return !year?.archived;
+              }).slice(0, 8).map((cls) => (
                 <button key={cls.id} className="block w-full truncate rounded-md px-2 py-1.5 text-left text-sm text-sidebar-ink hover:bg-white/10" onClick={() => navigate(`/class/${cls.id}/overview`)}>
                   {cls.subject_code} · {cls.section}
                 </button>
               ))}
             </div>
           )}
-          <div className="pt-4">
-            <SideLink to="/settings" icon={<Settings size={18} />} label="Settings" />
-          </div>
         </nav>
-        <p className="px-5 py-4 text-xs text-sidebar-muted">{storageLabel()}</p>
+        <div className="shrink-0 border-t border-white/10 px-3 py-3" onClick={() => setNavOpen(false)}>
+          <SideLink to="/archived" icon={<Archive size={18} />} label="Archived classes" />
+          <SideLink to="/settings" icon={<Settings size={18} />} label="Settings" />
+          <p className="px-3 pt-3 text-xs text-sidebar-muted">{storageLabel()}</p>
+        </div>
       </aside>
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-14 items-center gap-2 border-b border-line bg-surface px-3">

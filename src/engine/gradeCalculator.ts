@@ -10,6 +10,8 @@ import type {
   ContributionMode,
   GradeNode,
   GradeScaleRange,
+  RecitationColumn,
+  RecitationExtraPoint,
   RecitationRecord,
   RosterEntry,
   StudentScore,
@@ -714,14 +716,30 @@ export function attendanceRaw(
   return round2((tally.percent / 100) * maxScore);
 }
 
+export function componentPeriodId(node: GradeNode, nodes: GradeNode[]): string | null {
+  if (node.grading_period_id) return node.grading_period_id;
+  const parent = node.parent_id ? nodes.find((item) => item.id === node.parent_id) : undefined;
+  return parent?.grading_period_id ?? null;
+}
+
+export function sessionsForPeriod<T extends { id: string; grading_period_id?: string | null }>(
+  sessions: T[],
+  periodId: string | null,
+): T[] {
+  if (!periodId) return sessions;
+  return sessions.filter((session) => session.grading_period_id === periodId);
+}
+
 export function syncDerivedScores(
   roster: RosterEntry[],
   nodes: GradeNode[],
   attendance: AttendanceRecord[],
   recitation: RecitationRecord[],
   scores: StudentScore[],
-  sessions: Pick<ClassSession, 'id' | 'hours'>[] = [],
+  sessions: Pick<ClassSession, 'id' | 'hours' | 'grading_period_id'>[] = [],
   legends: AttendanceLegend[] = [],
+  extraColumns: Pick<RecitationColumn, 'id' | 'grading_period_id'>[] = [],
+  extraPoints: RecitationExtraPoint[] = [],
 ): StudentScore[] {
   const derivedIds = new Set(
     nodes
@@ -735,14 +753,21 @@ export function syncDerivedScores(
     const marks = attendance.filter((record) => record.student_id === student.id);
     const talks = recitation.filter((record) => record.student_id === student.id);
     for (const node of attendanceNodes) {
-      const raw = attendanceRaw(marks, sessions, legends, node.max_score);
+      const counted = sessionsForPeriod(sessions, componentPeriodId(node, nodes));
+      const countedIds = new Set(counted.map((session) => session.id));
+      const raw = attendanceRaw(marks.filter((record) => countedIds.has(record.session_id)), counted, legends, node.max_score);
       if (raw !== null) next.push({ student_id: student.id, node_id: node.id, raw_score: raw, raw_mark: '' });
     }
-    if (talks.length > 0) {
-      const raw = round2(talks.reduce((sum, record) => sum + record.points, 0));
-      for (const node of recitationNodes) {
-        next.push({ student_id: student.id, node_id: node.id, raw_score: raw, raw_mark: '' });
-      }
+    for (const node of recitationNodes) {
+      const periodId = componentPeriodId(node, nodes);
+      const counted = sessionsForPeriod(sessions, periodId);
+      const countedIds = new Set(counted.map((session) => session.id));
+      const columnIds = new Set((periodId ? extraColumns.filter((column) => column.grading_period_id === periodId) : extraColumns).map((column) => column.id));
+      const periodTalks = talks.filter((record) => countedIds.has(record.session_id));
+      const added = extraPoints.filter((point) => point.student_id === student.id && columnIds.has(point.column_id));
+      if (!periodTalks.length && !added.length) continue;
+      const raw = round2(periodTalks.reduce((sum, record) => sum + record.points, 0) + added.reduce((sum, point) => sum + point.points, 0));
+      next.push({ student_id: student.id, node_id: node.id, raw_score: raw, raw_mark: '' });
     }
   }
   return next;

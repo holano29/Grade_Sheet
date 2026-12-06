@@ -9,11 +9,12 @@ import { Badge, Button, Field, Modal, controlClass } from '../components/ui';
 export function DashboardPage() {
   const navigate = useNavigate();
   const state = useGradeStore();
-  const active = state.years.find((year) => year.is_active) ?? state.years[0];
+  const visibleYears = state.years.filter((year) => !year.archived);
+  const active = visibleYears.find((year) => year.is_active) ?? visibleYears[0];
   const [yearId, setYearId] = useState(active?.id ?? '');
-  const selected = yearId || active?.id || '';
+  const selected = visibleYears.some((year) => year.id === yearId) ? yearId : (active?.id ?? '');
   const terms = state.terms.filter((term) => term.academic_year_id === selected).sort((a, b) => a.order_index - b.order_index);
-  const classes = state.classes.filter((cls) => terms.some((term) => term.id === cls.term_id));
+  const classes = state.classes.filter((cls) => !cls.archived && terms.some((term) => term.id === cls.term_id));
   const [yearName, setYearName] = useState('');
   const [termName, setTermName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -46,7 +47,7 @@ export function DashboardPage() {
       <div className="mt-6 flex flex-wrap items-end gap-3">
         <Field label="Year">
           <select className={controlClass} value={selected} onChange={(event) => { setYearId(event.target.value); void state.activateYear(event.target.value); }}>
-            {state.years.map((year) => <option key={year.id} value={year.id}>{year.name}</option>)}
+            {visibleYears.map((year) => <option key={year.id} value={year.id}>{year.name}</option>)}
           </select>
         </Field>
         <form className="flex items-end gap-2" onSubmit={(event) => { event.preventDefault(); if (!yearName.trim()) return; void state.createYear(yearName); setYearName(''); }}>
@@ -55,7 +56,7 @@ export function DashboardPage() {
           </Field>
           <Button type="submit" variant="primary">Add year</Button>
         </form>
-        {selected ? <Button variant="danger" onClick={() => void state.deleteYear(selected)}>Delete year</Button> : null}
+        {selected ? <Button onClick={() => void state.archiveYear(selected)}>Archive year</Button> : null}
       </div>
 
       <section className="mt-8 grid gap-6 lg:grid-cols-[320px_1fr]">
@@ -108,7 +109,7 @@ export function DashboardPage() {
                   <div className="mt-3 flex flex-wrap gap-2">
                     <Button variant="primary" onClick={() => navigate(`/class/${cls.id}/overview`)}>Open</Button>
                     <Button onClick={() => navigate(`/class/${cls.id}/settings`)}>Edit</Button>
-                    <Button variant="danger" onClick={() => void state.removeClass(cls.id)}>Delete</Button>
+                    <Button onClick={() => void state.archiveClass(cls.id)}>Archive</Button>
                   </div>
                 </article>
               );

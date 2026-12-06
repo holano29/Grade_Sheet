@@ -74,7 +74,7 @@ export function InspectorDrawer({ nodeId, onClose }: { nodeId: string | null; on
                     </select>
                   </Field>
                   {node.component_subtype === 'ATTENDANCE' ? <p className="text-sm text-muted">Scores come from the attendance grid. Present counts full, late counts half, excused is left out, and a blank cell is not yet counted.</p> : null}
-                  {node.component_subtype === 'RECITATION' ? <p className="text-sm text-muted">Scores are the sum of session points on the Recitation page.</p> : null}
+                  {node.component_subtype === 'RECITATION' ? <p className="text-sm text-muted">The point total for this component’s grading period, and the grade computed from it, are filled in on the category page. They use the meetings included for that period, plus any additional point columns assigned to it.</p> : null}
                 </>
               ) : (
                 <>

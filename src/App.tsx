@@ -9,6 +9,7 @@ import { DashboardPage } from './pages/DashboardPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { RecitationPage } from './pages/RecitationPage';
 import { RosterPage } from './pages/RosterPage';
+import { ArchivedPage } from './pages/ArchivedPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { useGradeStore } from './store/useGradeStore';
 
@@ -19,6 +20,7 @@ export default function App() {
         <Route element={<AppShell />}>
           <Route index element={<DashboardPage />} />
           <Route path="settings" element={<SettingsPage />} />
+          <Route path="archived" element={<ArchivedPage />} />
           <Route path="class/:classId" element={<ClassGate />}>
             <Route index element={<Navigate to="overview" replace />} />
             <Route path="overview" element={<OverviewPage />} />

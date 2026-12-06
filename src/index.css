@@ -238,23 +238,23 @@ button, input, select, textarea {
   min-width: 220px;
   text-align: left;
   padding: 8px 12px;
-  background: rgb(var(--surface));
+  background-color: rgb(var(--surface));
   box-shadow: 1px 0 0 rgb(var(--line));
 }
 
 .grid-table thead th.sticky-col {
   z-index: 4;
-  background: rgb(var(--band));
+  background-color: rgb(var(--band));
 }
 
-.grid-table tr.row-fail td,
 .grid-table tr.row-fail td.sticky-col {
-  background: rgb(var(--danger) / 0.12);
+  background-color: rgb(var(--surface));
+  box-shadow: inset 4px 0 0 rgb(var(--danger)), 1px 0 0 rgb(var(--line));
 }
 
-.grid-table tr.row-watch td,
 .grid-table tr.row-watch td.sticky-col {
-  background: rgb(var(--warn) / 0.14);
+  background-color: rgb(var(--surface));
+  box-shadow: inset 4px 0 0 rgb(var(--warn)), 1px 0 0 rgb(var(--line));
 }
 
 .grid-table tr.row-dropped td {
@@ -297,6 +297,56 @@ button, input, select, textarea {
 .status-cell:focus {
   outline: none;
   box-shadow: inset 0 0 0 2px rgb(var(--accent));
+}
+
+.legend-select {
+  height: 42px;
+  max-width: 7.5rem;
+  border: 0;
+  background: transparent;
+  color: rgb(var(--ink));
+  font-size: 13px;
+}
+
+.legend-select:disabled,
+.lock-toggle:disabled {
+  opacity: 0.45;
+}
+
+.lock-toggle {
+  min-width: 1.75rem;
+  height: 1.75rem;
+  border: 0;
+  background: transparent;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.step-stack {
+  display: flex;
+  flex-direction: column;
+}
+
+.step-stack button {
+  min-width: 2rem;
+  border: 1px solid rgb(var(--line));
+  background: rgb(var(--surface));
+  color: rgb(var(--ink));
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.step-stack button + button {
+  border-top: 0;
+}
+
+.step-stack button:first-child {
+  border-radius: 6px 6px 0 0;
+}
+
+.step-stack button:last-child {
+  border-radius: 0 0 6px 6px;
 }
 
 .status-present,

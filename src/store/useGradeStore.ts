@@ -15,6 +15,7 @@ import {
   deleteGradingPeriod,
   deleteGradeNode,
   deleteScale,
+  deleteRecitationColumn,
   deleteSession,
   deleteTerm,
   deleteTransmutation,
@@ -25,10 +26,12 @@ import {
   importRoster,
   initDatabase,
   insertComponentGroup,
+  insertRecitationColumn,
   insertGradeNode,
   loadClassBundle,
   loadReference,
   removeEnrollment,
+  renameRecitationColumn,
   replaceClassSlice,
   replaceDerivedScores,
   replaceLegends,
@@ -36,10 +39,15 @@ import {
   saveScale,
   saveTransmutation,
   setActiveYear,
+  setClassArchived,
   setEnrollment,
   setNodeLocks,
+  setRecitationColumnPeriods,
+  setRecordLock,
   setSessionLock,
+  setSessionPeriods,
   setSetting,
+  setYearArchived,
   siblingClassIds,
   transaction,
   updateClass,
@@ -49,6 +57,7 @@ import {
   updateStudent,
   updateTerm,
   writeAttendance,
+  writeExtraRecitation,
   writeRecitation,
   writeScore,
   type BackupFile,
@@ -79,7 +88,7 @@ import {
   syncDerivedScores,
   weightCheck,
 } from '../engine/gradeCalculator';
-import { hoursBetween, scheduleLabel } from '../engine/scheduleGenerator';
+import { hoursBetween, scheduleLabel, weekLabel } from '../engine/scheduleGenerator';
 import {
   groupFile,
   groupFromCsv,
@@ -119,6 +128,8 @@ import type {
   Program,
   NewClassInput,
   ReferenceData,
+  RecitationColumn,
+  RecitationExtraPoint,
   RecitationRecord,
   RosterEntry,
   Student,
@@ -142,6 +153,11 @@ interface HistorySlice {
   sessions: ClassSession[];
   attendance: AttendanceRecord[];
   recitation: RecitationRecord[];
+  recitationColumns: RecitationColumn[];
+  recitationExtras: RecitationExtraPoint[];
+  attendanceLocks: { session_id: string; student_id: string }[];
+  recitationLocks: { session_id: string; student_id: string }[];
+  extraLocks: { column_id: string; student_id: string }[];
   legends: AttendanceLegend[];
 }
 
@@ -163,6 +179,11 @@ interface GradeState extends ReferenceData {
   sessions: ClassSession[];
   attendance: AttendanceRecord[];
   recitation: RecitationRecord[];
+  recitationColumns: RecitationColumn[];
+  recitationExtras: RecitationExtraPoint[];
+  attendanceLocks: { session_id: string; student_id: string }[];
+  recitationLocks: { session_id: string; student_id: string }[];
+  extraLocks: { column_id: string; student_id: string }[];
   legends: AttendanceLegend[];
   init: () => Promise<void>;
   answer: (accepted: boolean) => void;
@@ -170,6 +191,8 @@ interface GradeState extends ReferenceData {
   openClass: (classId: string) => Promise<void>;
   createYear: (name: string) => Promise<void>;
   deleteYear: (id: string) => Promise<void>;
+  archiveYear: (id: string) => Promise<void>;
+  restoreYear: (id: string) => Promise<void>;
   activateYear: (id: string) => Promise<void>;
   applyTermPreset: (yearId: string, preset: 'single' | 'semesters' | 'trimesters' | 'quarters') => Promise<void>;
   addBlankTerm: (yearId: string, name: string) => Promise<void>;
@@ -178,6 +201,8 @@ interface GradeState extends ReferenceData {
   createClass: (input: NewClassInput) => Promise<string | null>;
   editClass: (input: ClassRecord) => Promise<void>;
   removeClass: (id: string) => Promise<void>;
+  archiveClass: (id: string) => Promise<void>;
+  restoreClass: (id: string) => Promise<void>;
   loadDemo: () => Promise<string | null>;
   addRosterStudent: (input: Pick<Student, 'student_number' | 'last_name' | 'first_name' | 'middle_name'>) => Promise<void>;
   importRosterRows: (people: Pick<Student, 'student_number' | 'last_name' | 'first_name' | 'middle_name'>[]) => Promise<void>;
@@ -201,10 +226,21 @@ interface GradeState extends ReferenceData {
   saveComponentGroup: (group: ComponentGroup) => Promise<void>;
   removeComponentGroup: (id: string) => Promise<void>;
   setScore: (studentId: string, nodeId: string, raw: number | null, mark?: string) => Promise<void>;
+  setScores: (updates: { studentId: string; nodeId: string; raw: number | null; mark?: string }[]) => Promise<number>;
+  setRecitations: (updates: { sessionId: string; studentId: string; points: number | null }[], extras?: { columnId: string; studentId: string; points: number | null }[]) => Promise<number>;
   setAttendance: (sessionId: string, studentId: string, status: AttendanceStatus | null) => Promise<void>;
   setRecitation: (sessionId: string, studentId: string, points: number | null) => Promise<void>;
+  setExtraRecitation: (columnId: string, studentId: string, points: number | null) => Promise<void>;
+  addRecitationColumn: (title: string, periodId: string | null) => Promise<void>;
+  renameExtraColumn: (id: string, title: string) => Promise<void>;
+  removeRecitationColumn: (id: string) => Promise<void>;
+  setExtraColumnPeriods: (columnIds: string[], periodId: string | null) => Promise<void>;
+  toggleAttendanceLock: (sessionId: string, studentId: string) => Promise<void>;
+  toggleRecitationLock: (sessionId: string, studentId: string) => Promise<void>;
+  toggleExtraLock: (columnId: string, studentId: string) => Promise<void>;
   saveLegends: (legends: AttendanceLegend[]) => Promise<boolean>;
   addMakeup: (date: string, note: string, start: string, end: string, room: string) => Promise<void>;
+  setMeetingPeriods: (sessionIds: string[], periodId: string | null) => Promise<void>;
   removeSession: (id: string) => Promise<void>;
   toggleSessionLock: (id: string) => Promise<void>;
   saveTable: (table: TransmutationTable, ranges: TransmutationRange[], entries?: TransmutationEntry[]) => Promise<void>;
@@ -317,7 +353,7 @@ function scoreSignature(scores: StudentScore[]): string {
     .join(';');
 }
 
-function clearClass(): Pick<GradeState, 'activeClassId' | 'classRecord' | 'term' | 'year' | 'roster' | 'nodes' | 'componentGroups' | 'periods' | 'scores' | 'sessions' | 'attendance' | 'recitation' | 'legends'> {
+function clearClass(): Pick<GradeState, 'activeClassId' | 'classRecord' | 'term' | 'year' | 'roster' | 'nodes' | 'componentGroups' | 'periods' | 'scores' | 'sessions' | 'attendance' | 'recitation' | 'recitationColumns' | 'recitationExtras' | 'attendanceLocks' | 'recitationLocks' | 'extraLocks' | 'legends'> {
   return {
     activeClassId: null,
     classRecord: null,
@@ -331,6 +367,11 @@ function clearClass(): Pick<GradeState, 'activeClassId' | 'classRecord' | 'term'
     sessions: [],
     attendance: [],
     recitation: [],
+    recitationColumns: [],
+    recitationExtras: [],
+    attendanceLocks: [],
+    recitationLocks: [],
+    extraLocks: [],
     legends: [],
   };
 }
@@ -351,6 +392,23 @@ function pauseAndClear(update: () => void) {
   temporal.resume();
 }
 
+function derivedScores(
+  state: Pick<GradeState, 'roster' | 'nodes' | 'attendance' | 'recitation' | 'scores' | 'sessions' | 'legends' | 'recitationColumns' | 'recitationExtras'>,
+  patch: Partial<Pick<GradeState, 'nodes' | 'attendance' | 'recitation' | 'scores' | 'sessions' | 'legends' | 'recitationColumns' | 'recitationExtras'>> = {},
+): StudentScore[] {
+  return syncDerivedScores(
+    state.roster,
+    patch.nodes ?? state.nodes,
+    patch.attendance ?? state.attendance,
+    patch.recitation ?? state.recitation,
+    patch.scores ?? state.scores,
+    patch.sessions ?? state.sessions,
+    patch.legends ?? state.legends,
+    patch.recitationColumns ?? state.recitationColumns,
+    patch.recitationExtras ?? state.recitationExtras,
+  );
+}
+
 async function persistHistory() {
   const state = useGradeStore.getState();
   if (!state.activeClassId) return;
@@ -361,6 +419,11 @@ async function persistHistory() {
     sessions: state.sessions,
     attendance: state.attendance,
     recitation: state.recitation,
+    recitationColumns: state.recitationColumns,
+    recitationExtras: state.recitationExtras,
+    attendanceLocks: state.attendanceLocks,
+    recitationLocks: state.recitationLocks,
+    extraLocks: state.extraLocks,
     legends: state.legends,
   });
 }
@@ -462,7 +525,17 @@ export const useGradeStore = create<GradeState>()(
             flash('That class could not be opened.');
             return;
           }
-          const derived = syncDerivedScores(loaded.roster, loaded.nodes, loaded.attendance, loaded.recitation, loaded.scores, loaded.sessions, loaded.legends);
+          const derived = syncDerivedScores(
+            loaded.roster,
+            loaded.nodes,
+            loaded.attendance,
+            loaded.recitation,
+            loaded.scores,
+            loaded.sessions,
+            loaded.legends,
+            loaded.recitationColumns,
+            loaded.recitationExtras,
+          );
           const bundle = scoreSignature(derived) === scoreSignature(loaded.scores) ? loaded : { ...loaded, scores: derived };
           if (bundle !== loaded) await replaceDerivedScores(bundle.nodes, bundle.scores);
           pauseAndClear(() =>
@@ -479,6 +552,11 @@ export const useGradeStore = create<GradeState>()(
               sessions: bundle.sessions,
               attendance: bundle.attendance,
               recitation: bundle.recitation,
+              recitationColumns: bundle.recitationColumns,
+              recitationExtras: bundle.recitationExtras,
+              attendanceLocks: bundle.attendanceLocks,
+              recitationLocks: bundle.recitationLocks,
+              extraLocks: bundle.extraLocks,
               legends: bundle.legends,
             }),
           );
@@ -497,6 +575,22 @@ export const useGradeStore = create<GradeState>()(
         await deleteYear(id);
         if (get().year?.id === id) pauseAndClear(() => set(clearClass()));
         await refreshReference(set);
+      },
+      archiveYear: async (id) => {
+        const year = get().years.find((item) => item.id === id);
+        const accepted = await ask(set, `Archive ${year?.name ?? 'this year'}? Its classes stay saved, and the year can be restored from Archived classes.`, 'Archive year');
+        if (!accepted) return;
+        await setYearArchived(id, true);
+        const openTerm = get().term;
+        if (openTerm?.academic_year_id === id) pauseAndClear(() => set(clearClass()));
+        await refreshReference(set);
+        flash(`Archived ${year?.name ?? 'the year'}.`);
+      },
+      restoreYear: async (id) => {
+        const year = get().years.find((item) => item.id === id);
+        await setYearArchived(id, false);
+        await refreshReference(set);
+        flash(`Restored ${year?.name ?? 'the year'}.`);
       },
       activateYear: async (id) => {
         await setActiveYear(id);
@@ -556,7 +650,28 @@ export const useGradeStore = create<GradeState>()(
         try {
           await deleteGradingPeriod(id);
           const loaded = await loadClassBundle(classId);
-          if (loaded) set({ periods: loaded.periods, nodes: loaded.nodes, componentGroups: loaded.componentGroups });
+          if (loaded) {
+            const scores = syncDerivedScores(
+              loaded.roster,
+              loaded.nodes,
+              loaded.attendance,
+              loaded.recitation,
+              loaded.scores,
+              loaded.sessions,
+              loaded.legends,
+              loaded.recitationColumns,
+              loaded.recitationExtras,
+            );
+            await replaceDerivedScores(loaded.nodes, scores);
+            set({
+              periods: loaded.periods,
+              nodes: loaded.nodes,
+              componentGroups: loaded.componentGroups,
+              sessions: loaded.sessions,
+              recitationColumns: loaded.recitationColumns,
+              scores,
+            });
+          }
         } catch (error) {
           flash(error instanceof Error ? error.message : 'That grading period could not be removed.');
         }
@@ -586,6 +701,23 @@ export const useGradeStore = create<GradeState>()(
         await deleteClass(id);
         if (get().activeClassId === id) pauseAndClear(() => set(clearClass()));
         await refreshReference(set);
+      },
+      archiveClass: async (id) => {
+        const cls = get().classes.find((item) => item.id === id);
+        const label = `${cls?.subject_code ?? 'This class'} ${cls?.section ?? ''}`.trim();
+        const accepted = await ask(set, `Archive ${label}? The grade record stays saved and can be restored from Archived classes.`, 'Archive class');
+        if (!accepted) return;
+        await setClassArchived(id, true);
+        if (get().activeClassId === id) pauseAndClear(() => set(clearClass()));
+        await refreshReference(set);
+        flash(`Archived ${label}.`);
+      },
+      restoreClass: async (id) => {
+        const cls = get().classes.find((item) => item.id === id);
+        const label = `${cls?.subject_code ?? 'The class'} ${cls?.section ?? ''}`.trim();
+        await setClassArchived(id, false);
+        await refreshReference(set);
+        flash(`Restored ${label}.`);
       },
       loadDemo: async () => {
         try {
@@ -954,31 +1086,160 @@ export const useGradeStore = create<GradeState>()(
         if (raw !== null || mark.trim()) scores.push({ student_id: studentId, node_id: nodeId, raw_score: raw, raw_mark: mark.trim() });
         set({ scores });
       },
+      setScores: async (updates) => {
+        const accepted = updates.filter((update) => {
+          if (lockMessage(get().nodes, update.nodeId)) return false;
+          const node = nodeById(get().nodes, update.nodeId);
+          return Boolean(node) && node?.component_subtype !== 'ATTENDANCE' && node?.component_subtype !== 'RECITATION';
+        });
+        if (!accepted.length) {
+          flash('Those scores stay on their own page, or the component is locked.');
+          return 0;
+        }
+        await transaction(async () => {
+          for (const update of accepted) await writeScore(update.studentId, update.nodeId, update.raw, update.mark ?? '');
+        });
+        let scores = get().scores;
+        for (const update of accepted) {
+          const mark = (update.mark ?? '').trim();
+          scores = scores.filter((score) => !(score.student_id === update.studentId && score.node_id === update.nodeId));
+          if (update.raw !== null || mark) scores.push({ student_id: update.studentId, node_id: update.nodeId, raw_score: update.raw, raw_mark: mark });
+        }
+        set({ scores });
+        flash(`Recorded ${accepted.length} score${accepted.length === 1 ? '' : 's'}.`);
+        return accepted.length;
+      },
+      setRecitations: async (updates, extras = []) => {
+        const accepted = updates.filter((update) => {
+          const session = get().sessions.find((item) => item.id === update.sessionId);
+          const lockedRecord = get().recitationLocks.some((lock) => lock.session_id === update.sessionId && lock.student_id === update.studentId);
+          return session && !session.is_locked && !lockedRecord;
+        });
+        const extraAccepted = extras.filter((update) => {
+          const column = get().recitationColumns.some((item) => item.id === update.columnId);
+          const lockedRecord = get().extraLocks.some((lock) => lock.column_id === update.columnId && lock.student_id === update.studentId);
+          return column && !lockedRecord;
+        });
+        if (!accepted.length && !extraAccepted.length) {
+          flash(updates.length ? 'Those meetings or records are locked.' : 'Those columns or records are locked.');
+          return 0;
+        }
+        await transaction(async () => {
+          for (const update of accepted) await writeRecitation(update.sessionId, update.studentId, update.points);
+          for (const update of extraAccepted) await writeExtraRecitation(update.columnId, update.studentId, update.points);
+        });
+        let recitation = get().recitation;
+        for (const update of accepted) {
+          recitation = recitation.filter((record) => !(record.session_id === update.sessionId && record.student_id === update.studentId));
+          if (update.points !== null) recitation.push({ session_id: update.sessionId, student_id: update.studentId, points: update.points });
+        }
+        let recitationExtras = get().recitationExtras;
+        for (const update of extraAccepted) {
+          recitationExtras = recitationExtras.filter((point) => !(point.column_id === update.columnId && point.student_id === update.studentId));
+          if (update.points !== null) recitationExtras.push({ column_id: update.columnId, student_id: update.studentId, points: update.points });
+        }
+        const recorded = accepted.length + extraAccepted.length;
+        const scores = derivedScores(get(), { recitation, recitationExtras });
+        await replaceDerivedScores(get().nodes, scores);
+        set({ recitation, recitationExtras, scores });
+        flash(`Recorded ${recorded} score${recorded === 1 ? '' : 's'}.`);
+        return recorded;
+      },
       setAttendance: async (sessionId, studentId, status) => {
         const session = get().sessions.find((item) => item.id === sessionId);
         if (session?.is_locked) {
-          flash('This session is locked.');
+          flash('This meeting is locked.');
+          return;
+        }
+        if (get().attendanceLocks.some((lock) => lock.session_id === sessionId && lock.student_id === studentId)) {
+          flash('This attendance record is locked.');
           return;
         }
         await writeAttendance(sessionId, studentId, status);
         const attendance = get().attendance.filter((record) => !(record.session_id === sessionId && record.student_id === studentId));
         if (status) attendance.push({ session_id: sessionId, student_id: studentId, status });
-        const scores = syncDerivedScores(get().roster, get().nodes, attendance, get().recitation, get().scores, get().sessions, get().legends);
+        const scores = derivedScores(get(), { attendance });
         await replaceDerivedScores(get().nodes, scores);
         set({ attendance, scores });
       },
       setRecitation: async (sessionId, studentId, points) => {
         const session = get().sessions.find((item) => item.id === sessionId);
         if (session?.is_locked) {
-          flash('This session is locked.');
+          flash('This meeting is locked.');
+          return;
+        }
+        if (get().recitationLocks.some((lock) => lock.session_id === sessionId && lock.student_id === studentId)) {
+          flash('This recitation record is locked.');
           return;
         }
         await writeRecitation(sessionId, studentId, points);
         const recitation = get().recitation.filter((record) => !(record.session_id === sessionId && record.student_id === studentId));
         if (points !== null) recitation.push({ session_id: sessionId, student_id: studentId, points });
-        const scores = syncDerivedScores(get().roster, get().nodes, get().attendance, recitation, get().scores, get().sessions, get().legends);
+        const scores = derivedScores(get(), { recitation });
         await replaceDerivedScores(get().nodes, scores);
         set({ recitation, scores });
+      },
+      setExtraRecitation: async (columnId, studentId, points) => {
+        if (!get().recitationColumns.some((column) => column.id === columnId)) return;
+        if (get().extraLocks.some((lock) => lock.column_id === columnId && lock.student_id === studentId)) {
+          flash('This recitation record is locked.');
+          return;
+        }
+        await writeExtraRecitation(columnId, studentId, points);
+        const recitationExtras = get().recitationExtras.filter((point) => !(point.column_id === columnId && point.student_id === studentId));
+        if (points !== null) recitationExtras.push({ column_id: columnId, student_id: studentId, points });
+        const scores = derivedScores(get(), { recitationExtras });
+        await replaceDerivedScores(get().nodes, scores);
+        set({ recitationExtras, scores });
+      },
+      addRecitationColumn: async (title, periodId) => {
+        const classId = get().activeClassId;
+        if (!classId) return;
+        const name = title.trim() || 'Additional points';
+        const period = periodId || (get().periods.length === 1 ? get().periods[0]?.id ?? null : null);
+        const column = {
+          id: uid(),
+          class_id: classId,
+          title: name,
+          grading_period_id: period,
+          order_index: get().recitationColumns.length,
+        };
+        await insertRecitationColumn(column);
+        set({ recitationColumns: [...get().recitationColumns, column] });
+      },
+      renameExtraColumn: async (id, title) => {
+        const name = title.trim();
+        if (!name) return;
+        await renameRecitationColumn(id, name);
+        set({ recitationColumns: get().recitationColumns.map((column) => (column.id === id ? { ...column, title: name } : column)) });
+      },
+      removeRecitationColumn: async (id) => {
+        const column = get().recitationColumns.find((item) => item.id === id);
+        if (!column) return;
+        const used = get().recitationExtras.some((point) => point.column_id === id);
+        if (used) {
+          const accepted = await ask(set, `Remove “${column.title}” and the points recorded in it?`, 'Remove column');
+          if (!accepted) return;
+        }
+        await deleteRecitationColumn(id);
+        const recitationColumns = get().recitationColumns.filter((item) => item.id !== id);
+        const recitationExtras = get().recitationExtras.filter((point) => point.column_id !== id);
+        const extraLocks = get().extraLocks.filter((lock) => lock.column_id !== id);
+        const scores = derivedScores(get(), { recitationColumns, recitationExtras });
+        await replaceDerivedScores(get().nodes, scores);
+        set({ recitationColumns, recitationExtras, extraLocks, scores });
+      },
+      setExtraColumnPeriods: async (columnIds, periodId) => {
+        const wanted = new Set(columnIds);
+        const updates = get().recitationColumns
+          .filter((column) => wanted.has(column.id) && column.grading_period_id !== periodId)
+          .map((column) => ({ id: column.id, grading_period_id: periodId }));
+        if (!updates.length) return;
+        await setRecitationColumnPeriods(updates);
+        const recitationColumns = get().recitationColumns.map((column) => (wanted.has(column.id) ? { ...column, grading_period_id: periodId } : column));
+        const scores = derivedScores(get(), { recitationColumns });
+        await replaceDerivedScores(get().nodes, scores);
+        set({ recitationColumns, scores });
       },
       addMakeup: async (date, note, start, end, room) => {
         const classId = get().activeClassId;
@@ -988,6 +1249,9 @@ export const useGradeStore = create<GradeState>()(
           flash('The make-up class needs an end time after its start time.');
           return;
         }
+        const record = get().classRecord;
+        const label = weekLabel(record?.start_date ?? date, date);
+        const sibling = get().sessions.find((item) => item.grading_period_id && weekLabel(record?.start_date ?? date, item.session_date) === label);
         const session: ClassSession = {
           id: uid(),
           class_id: classId,
@@ -999,9 +1263,22 @@ export const useGradeStore = create<GradeState>()(
           end_time: end,
           room: room.trim(),
           hours,
+          grading_period_id: sibling?.grading_period_id ?? (get().periods.length === 1 ? get().periods[0]?.id ?? null : null),
         };
         await addSession(session);
         set({ sessions: [...get().sessions, session] });
+      },
+      setMeetingPeriods: async (sessionIds, periodId) => {
+        const wanted = new Set(sessionIds);
+        const updates = get().sessions
+          .filter((session) => wanted.has(session.id) && session.grading_period_id !== periodId)
+          .map((session) => ({ id: session.id, grading_period_id: periodId }));
+        if (!updates.length) return;
+        await setSessionPeriods(updates);
+        const sessions = get().sessions.map((session) => (wanted.has(session.id) ? { ...session, grading_period_id: periodId } : session));
+        const scores = derivedScores(get(), { sessions });
+        await replaceDerivedScores(get().nodes, scores);
+        set({ sessions, scores });
       },
       saveLegends: async (legends) => {
         const classId = get().activeClassId;
@@ -1038,7 +1315,7 @@ export const useGradeStore = create<GradeState>()(
         for (const change of renamed) {
           attendance = attendance.map((record) => (record.status === change.token ? { ...record, status: change.code } : record));
         }
-        const scores = syncDerivedScores(get().roster, get().nodes, attendance, get().recitation, get().scores, get().sessions, next);
+        const scores = derivedScores(get(), { attendance, legends: next });
         await replaceDerivedScores(get().nodes, scores);
         set({ legends: next, attendance, scores });
         return true;
@@ -1058,9 +1335,43 @@ export const useGradeStore = create<GradeState>()(
         await deleteSession(id);
         const attendance = get().attendance.filter((record) => record.session_id !== id);
         const recitation = get().recitation.filter((record) => record.session_id !== id);
-        const scores = syncDerivedScores(get().roster, get().nodes, attendance, recitation, get().scores, get().sessions, get().legends);
+        const scores = derivedScores(get(), { attendance, recitation });
         await replaceDerivedScores(get().nodes, scores);
-        set({ sessions: get().sessions.filter((item) => item.id !== id), attendance, recitation, scores });
+        set({
+          sessions: get().sessions.filter((item) => item.id !== id),
+          attendance,
+          recitation,
+          attendanceLocks: get().attendanceLocks.filter((lock) => lock.session_id !== id),
+          recitationLocks: get().recitationLocks.filter((lock) => lock.session_id !== id),
+          scores,
+        });
+      },
+      toggleAttendanceLock: async (sessionId, studentId) => {
+        const classId = get().activeClassId;
+        if (!classId) return;
+        const locked = !get().attendanceLocks.some((lock) => lock.session_id === sessionId && lock.student_id === studentId);
+        await setRecordLock(classId, 'attendance', sessionId, studentId, locked);
+        const attendanceLocks = get().attendanceLocks.filter((lock) => !(lock.session_id === sessionId && lock.student_id === studentId));
+        if (locked) attendanceLocks.push({ session_id: sessionId, student_id: studentId });
+        set({ attendanceLocks });
+      },
+      toggleRecitationLock: async (sessionId, studentId) => {
+        const classId = get().activeClassId;
+        if (!classId) return;
+        const locked = !get().recitationLocks.some((lock) => lock.session_id === sessionId && lock.student_id === studentId);
+        await setRecordLock(classId, 'recitation', sessionId, studentId, locked);
+        const recitationLocks = get().recitationLocks.filter((lock) => !(lock.session_id === sessionId && lock.student_id === studentId));
+        if (locked) recitationLocks.push({ session_id: sessionId, student_id: studentId });
+        set({ recitationLocks });
+      },
+      toggleExtraLock: async (columnId, studentId) => {
+        const classId = get().activeClassId;
+        if (!classId) return;
+        const locked = !get().extraLocks.some((lock) => lock.column_id === columnId && lock.student_id === studentId);
+        await setRecordLock(classId, 'extra', columnId, studentId, locked);
+        const extraLocks = get().extraLocks.filter((lock) => !(lock.column_id === columnId && lock.student_id === studentId));
+        if (locked) extraLocks.push({ column_id: columnId, student_id: studentId });
+        set({ extraLocks });
       },
       toggleSessionLock: async (id) => {
         const session = get().sessions.find((item) => item.id === id);
@@ -1359,6 +1670,11 @@ export const useGradeStore = create<GradeState>()(
         sessions: state.sessions,
         attendance: state.attendance,
         recitation: state.recitation,
+        recitationColumns: state.recitationColumns,
+        recitationExtras: state.recitationExtras,
+        attendanceLocks: state.attendanceLocks,
+        recitationLocks: state.recitationLocks,
+        extraLocks: state.extraLocks,
         legends: state.legends,
       }),
       equality: (past, current) => JSON.stringify(past) === JSON.stringify(current),

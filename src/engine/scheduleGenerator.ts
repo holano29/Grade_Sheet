@@ -55,6 +55,44 @@ export function generateRegularDates(start: string, end: string, days: string[])
   return dates;
 }
 
+export function defaultPeriodForSessions(
+  sessions: { id: string; session_date: string }[],
+  periods: { id: string }[],
+  startDate: string,
+): Record<string, string | null> {
+  const result: Record<string, string | null> = {};
+  if (!periods.length) {
+    for (const session of sessions) result[session.id] = null;
+    return result;
+  }
+  if (periods.length === 1) {
+    for (const session of sessions) result[session.id] = periods[0].id;
+    return result;
+  }
+  const weeks: string[] = [];
+  const byWeek = new Map<string, { id: string; session_date: string }[]>();
+  const ordered = [...sessions].sort((a, b) => a.session_date.localeCompare(b.session_date));
+  for (const session of ordered) {
+    const label = weekLabel(startDate, session.session_date);
+    if (!byWeek.has(label)) {
+      byWeek.set(label, []);
+      weeks.push(label);
+    }
+    byWeek.get(label)?.push(session);
+  }
+  const base = Math.floor(weeks.length / periods.length);
+  const extra = weeks.length % periods.length;
+  let cursor = 0;
+  periods.forEach((period, index) => {
+    const count = base + (index < extra ? 1 : 0);
+    for (const label of weeks.slice(cursor, cursor + count)) {
+      for (const session of byWeek.get(label) ?? []) result[session.id] = period.id;
+    }
+    cursor += count;
+  });
+  return result;
+}
+
 export function weekLabel(start: string, date: string): string {
   const startDate = parseDate(start);
   const current = parseDate(date);

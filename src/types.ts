@@ -13,6 +13,7 @@ export interface AcademicYear {
   id: string;
   name: string;
   is_active: boolean;
+  archived: boolean;
   created_at: string;
 }
 
@@ -97,6 +98,7 @@ export interface ClassRecord {
   instructor_id: string | null;
   transmutation_group_id: string | null;
   signatories: Signatory[];
+  archived: boolean;
 }
 
 export interface Student {
@@ -224,6 +226,7 @@ export interface ClassSession {
   end_time: string;
   room: string;
   hours: number;
+  grading_period_id: string | null;
 }
 
 export interface AttendanceRecord {
@@ -234,6 +237,20 @@ export interface AttendanceRecord {
 
 export interface RecitationRecord {
   session_id: string;
+  student_id: string;
+  points: number;
+}
+
+export interface RecitationColumn {
+  id: string;
+  class_id: string;
+  title: string;
+  grading_period_id: string | null;
+  order_index: number;
+}
+
+export interface RecitationExtraPoint {
+  column_id: string;
   student_id: string;
   points: number;
 }
@@ -293,6 +310,11 @@ export interface ClassBundle {
   sessions: ClassSession[];
   attendance: AttendanceRecord[];
   recitation: RecitationRecord[];
+  recitationColumns: RecitationColumn[];
+  recitationExtras: RecitationExtraPoint[];
+  attendanceLocks: { session_id: string; student_id: string }[];
+  recitationLocks: { session_id: string; student_id: string }[];
+  extraLocks: { column_id: string; student_id: string }[];
   legends: AttendanceLegend[];
 }
 

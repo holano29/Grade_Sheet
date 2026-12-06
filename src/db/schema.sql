@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS academic_years (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   is_active INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -33,6 +34,8 @@ CREATE TABLE IF NOT EXISTS classes (
   instructor_id TEXT,
   transmutation_group_id TEXT,
   signatories TEXT NOT NULL DEFAULT '[]',
+  session_periods_ready INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0,
   FOREIGN KEY (term_id) REFERENCES academic_terms(id) ON DELETE CASCADE
 );
 
@@ -193,6 +196,7 @@ CREATE TABLE IF NOT EXISTS class_sessions (
   end_time TEXT NOT NULL DEFAULT '',
   room TEXT NOT NULL DEFAULT '',
   hours REAL NOT NULL DEFAULT 1,
+  grading_period_id TEXT,
   FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
 );
 
@@ -224,6 +228,35 @@ CREATE TABLE IF NOT EXISTS recitation_records (
   PRIMARY KEY (session_id, student_id),
   FOREIGN KEY (session_id) REFERENCES class_sessions(id) ON DELETE CASCADE,
   FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+);
+
+-- Extra recitation scores that are not a class meeting. They still count in one grading period.
+CREATE TABLE IF NOT EXISTS recitation_columns (
+  id TEXT PRIMARY KEY,
+  class_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  grading_period_id TEXT,
+  order_index INTEGER NOT NULL DEFAULT 0,
+  FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS recitation_extra_points (
+  column_id TEXT NOT NULL,
+  student_id TEXT NOT NULL,
+  points REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (column_id, student_id),
+  FOREIGN KEY (column_id) REFERENCES recitation_columns(id) ON DELETE CASCADE,
+  FOREIGN KEY (student_id) REFERENCES students(id) ON DELETE CASCADE
+);
+
+-- A locked attendance mark, recitation score, or extra points cell. record_id is the meeting or the extra column.
+CREATE TABLE IF NOT EXISTS record_locks (
+  class_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  record_id TEXT NOT NULL,
+  student_id TEXT NOT NULL,
+  PRIMARY KEY (kind, record_id, student_id),
+  FOREIGN KEY (class_id) REFERENCES classes(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS grade_templates (

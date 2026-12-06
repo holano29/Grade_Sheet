@@ -139,9 +139,9 @@ function ClassSettings({ record }: { record: ClassRecord }) {
         </div>
         <div className="flex flex-wrap gap-2">
           <Button variant="primary" type="submit">Save class settings</Button>
-          <Button variant="danger" onClick={() => void state.removeClass(record.id).then(() => {
-            if (!useGradeStore.getState().classes.some((item) => item.id === record.id)) navigate('/');
-          })}>Delete class</Button>
+          <Button type="button" onClick={() => void state.archiveClass(record.id).then(() => {
+            if (useGradeStore.getState().classes.find((item) => item.id === record.id)?.archived) navigate('/');
+          })}>Archive class</Button>
         </div>
       </form>
       <section className="space-y-3 rounded-2xl border border-line bg-surface p-4">
