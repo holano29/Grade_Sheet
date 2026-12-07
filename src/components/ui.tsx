@@ -41,12 +41,14 @@ export function Modal({
   onClose,
   children,
   wide = false,
+  preview = false,
 }: {
   open: boolean;
   title: string;
   onClose: () => void;
   children: ReactNode;
   wide?: boolean;
+  preview?: boolean;
 }) {
   return (
     <AnimatePresence>
@@ -65,7 +67,7 @@ export function Modal({
             initial={{ y: 12, opacity: 0 }}
             animate={{ y: 0, opacity: 1 }}
             exit={{ y: 12, opacity: 0 }}
-            className={`relative max-h-[90vh] overflow-auto rounded-2xl bg-surface p-5 text-ink shadow-card ${wide ? 'w-full max-w-3xl' : 'w-full max-w-lg'}`}
+            className={`relative rounded-2xl bg-surface p-5 text-ink shadow-card ${preview ? 'flex h-[88vh] w-full max-w-6xl flex-col overflow-hidden' : `max-h-[90vh] overflow-auto ${wide ? 'w-full max-w-3xl' : 'w-full max-w-lg'}`}`}
           >
             <div className="mb-4 flex items-start justify-between gap-4">
               <h2 className="font-display text-2xl leading-none">{title}</h2>

@@ -8,6 +8,7 @@ import { ClassSettingsPage } from './pages/ClassSettingsPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { OverviewPage } from './pages/OverviewPage';
 import { RecitationPage } from './pages/RecitationPage';
+import { ReportsPage } from './pages/ReportsPage';
 import { RosterPage } from './pages/RosterPage';
 import { ArchivedPage } from './pages/ArchivedPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -29,6 +30,7 @@ export default function App() {
             <Route path="attendance" element={<AttendancePage />} />
             <Route path="recitation" element={<RecitationPage />} />
             <Route path="students" element={<RosterPage />} />
+            <Route path="reports" element={<ReportsPage />} />
             <Route path="settings" element={<ClassSettingsPage />} />
           </Route>
         </Route>

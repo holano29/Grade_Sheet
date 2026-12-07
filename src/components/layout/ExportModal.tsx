@@ -1,9 +1,18 @@
 import { useState } from 'react';
 import { EXPORT_THEMES, PAPER_CHOICES, type ExportPaper, type ExportReport, type PaperChoice, type ThemeName } from '../../engine/exportEngine';
 import { useGradeStore } from '../../store/useGradeStore';
-import { Button, Field, Modal, controlClass } from '../ui';
+import { Button, Field, controlClass } from '../ui';
 
 type ExportFormat = 'xlsx' | 'pdf' | 'csv';
+
+export interface ExportFormOptions {
+  scope: 'term' | 'year';
+  format: ExportFormat;
+  theme: ThemeName;
+  report: ExportReport;
+  includeNotes: boolean;
+  paper: ExportPaper;
+}
 
 const REPORTS: { id: ExportReport; label: string; detail: string; formats: ExportFormat[] }[] = [
   {
@@ -50,8 +59,7 @@ const FORMAT_LABELS: Record<ExportFormat, string> = {
   csv: 'Spreadsheet (.csv)',
 };
 
-export function ExportModal({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const exportGrades = useGradeStore((state) => state.exportGrades);
+export function ExportPanel({ onPreview }: { onPreview: (options: ExportFormOptions) => Promise<void> }) {
   const classRecord = useGradeStore((state) => state.classRecord);
   const [scope, setScope] = useState<'term' | 'year'>('term');
   const [report, setReport] = useState<ExportReport>('sheet');
@@ -67,29 +75,31 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
   const selected = REPORTS.find((item) => item.id === report) ?? REPORTS[0];
 
   return (
-    <Modal open={open} title="Export and reports" onClose={onClose}>
-      <form
-        className="space-y-4"
-        onSubmit={(event) => {
-          event.preventDefault();
-          setBusy(true);
-          setMessage('');
-          void exportGrades({
-            scope,
-            format,
-            theme,
-            report,
-            includeNotes,
-            paper: { choice: paperChoice, orientation, widthMm: Number(widthMm), heightMm: Number(heightMm) },
-          })
-            .then((saved) => setMessage(saved ? 'Export saved.' : 'Export cancelled.'))
-            .catch((error: unknown) => setMessage(error instanceof Error ? error.message : 'Export failed.'))
-            .finally(() => setBusy(false));
-        }}
-      >
-        <p className="text-sm text-muted">
-          {classRecord ? `${classRecord.subject_code} · ${classRecord.section}` : 'Open a class first.'} {selected.detail} Logos come from General settings. Signatories come from Class settings.
+    <form
+      className="space-y-4 rounded-2xl border border-line bg-surface p-4"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setBusy(true);
+        setMessage('');
+        void onPreview({
+          scope,
+          format,
+          theme,
+          report,
+          includeNotes,
+          paper: { choice: paperChoice, orientation, widthMm: Number(widthMm), heightMm: Number(heightMm) },
+        })
+          .catch((error: unknown) => setMessage(error instanceof Error ? error.message : 'The preview could not be prepared.'))
+          .finally(() => setBusy(false));
+      }}
+    >
+      <div>
+        <h3 className="font-display text-2xl">Export a file</h3>
+        <p className="mt-1 text-sm text-muted">
+          {classRecord ? `${classRecord.subject_code} · ${classRecord.section}` : 'Open a class first.'} {selected.detail} A preview opens before anything is saved. Logos come from General settings. Signatories come from Class settings.
         </p>
+      </div>
+      <div className="grid gap-3 md:grid-cols-2">
         <Field label="Report">
           <select
             className={controlClass}
@@ -141,30 +151,29 @@ export function ExportModal({ open, onClose }: { open: boolean; onClose: () => v
                 <option value="portrait">Portrait</option>
               </select>
             </Field>
-            {paperChoice === 'custom' ? (
-              <div className="grid grid-cols-2 gap-3">
-                <Field label="Width (mm)">
-                  <input className={controlClass} inputMode="decimal" value={widthMm} onChange={(event) => setWidthMm(event.target.value)} />
-                </Field>
-                <Field label="Height (mm)">
-                  <input className={controlClass} inputMode="decimal" value={heightMm} onChange={(event) => setHeightMm(event.target.value)} />
-                </Field>
-              </div>
-            ) : null}
           </>
         )}
-        {report === 'progress' ? (
-          <label className="flex items-start gap-2 text-sm text-ink">
-            <input type="checkbox" className="mt-1" checked={includeNotes} onChange={(event) => setIncludeNotes(event.target.checked)} />
-            <span>Include private notes. Leave this off when the file will be shared.</span>
-          </label>
-        ) : null}
-        {message ? <p className="text-sm">{message}</p> : null}
-        <div className="flex justify-end gap-2">
-          <Button onClick={onClose}>Cancel</Button>
-          <Button variant="primary" type="submit" disabled={busy || !classRecord}>{busy ? 'Preparing…' : 'Export'}</Button>
+      </div>
+      {format !== 'csv' && paperChoice === 'custom' ? (
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Width (mm)">
+            <input className={controlClass} inputMode="decimal" value={widthMm} onChange={(event) => setWidthMm(event.target.value)} />
+          </Field>
+          <Field label="Height (mm)">
+            <input className={controlClass} inputMode="decimal" value={heightMm} onChange={(event) => setHeightMm(event.target.value)} />
+          </Field>
         </div>
-      </form>
-    </Modal>
+      ) : null}
+      {report === 'progress' ? (
+        <label className="flex items-start gap-2 text-sm text-ink">
+          <input type="checkbox" className="mt-1" checked={includeNotes} onChange={(event) => setIncludeNotes(event.target.checked)} />
+          <span>Include private notes. Leave this off when the file will be shared.</span>
+        </label>
+      ) : null}
+      {message ? <p className="text-sm">{message}</p> : null}
+      <div className="flex justify-end">
+        <Button variant="primary" type="submit" disabled={busy || !classRecord}>{busy ? 'Preparing preview…' : 'Preview'}</Button>
+      </div>
+    </form>
   );
 }

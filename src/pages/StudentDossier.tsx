@@ -191,13 +191,13 @@ export function StudentDossier({ studentId, onBack }: { studentId: string; onBac
               .map((item) => item.categories.find((entry) => entry.nodeId === category.nodeId)?.transmuted)
               .filter((value): value is number => value !== null && value !== undefined);
             const classMean = values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
-            return { title: category.title, student: category.transmuted, classMean };
+            return { id: category.nodeId, title: category.title, student: category.transmuted, classMean };
           })}
           attendancePercent={tally.percent}
           classAttendance={averageAttendance(activeIds, state.attendance, sessions, state.legends)}
           recitationTotal={recitation.length ? recitationTotal : null}
           missing={result.categories.flatMap((category) => category.components.flatMap((component) => {
-            if (component.raw !== null) return [];
+            if (component.raw !== null || component.mark.trim()) return [];
             const node = state.nodes.find((item) => item.id === component.nodeId);
             return [node?.title ?? 'Component'];
           }))}
@@ -267,7 +267,7 @@ function Summary({
   highest: number | null;
   lowest: number | null;
   meanGap: number | null;
-  categories: { title: string; student: number | null; classMean: number | null }[];
+  categories: { id: string; title: string; student: number | null; classMean: number | null }[];
   attendancePercent: number | null;
   classAttendance: number | null;
   recitationTotal: number | null;
@@ -294,7 +294,7 @@ function Summary({
         <h3 className="font-display text-3xl">Categories against the class</h3>
         <div className="mt-3 space-y-3">
           {categories.map((category) => (
-            <div key={category.title}>
+            <div key={category.id}>
               <div className="flex justify-between text-base">
                 <span>{category.title}</span>
                 <span className="tabular text-muted"><EquivalentValue value={category.student} /> · class <EquivalentValue value={category.classMean} /></span>

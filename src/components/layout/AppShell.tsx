@@ -1,14 +1,13 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { NavLink, Outlet, useMatch, useNavigate } from 'react-router-dom';
 import { useStore } from 'zustand';
-import { Archive, BookOpen, CalendarCheck, MessageSquare, Redo2, Settings, SlidersHorizontal, Table2, Undo2, Users } from 'lucide-react';
+import { Archive, BarChart3, BookOpen, CalendarCheck, MessageSquare, Redo2, Settings, SlidersHorizontal, Table2, Undo2, Users } from 'lucide-react';
 import { storageLabel } from '../../db/database';
 import { categoriesInPeriod, categoriesOf } from '../../engine/gradeCalculator';
 import { useGradeStore } from '../../store/useGradeStore';
 import { CategoryIcon } from '../CategoryIcon';
 import { Button } from '../ui';
 import { DarkModeToggle } from '../AppearanceControls';
-import { ExportModal } from './ExportModal';
 
 const PERIOD_MARKS = ['#9dc8ff', '#f3c56b', '#8ee0c2', '#f3a8c4', '#cbb8ff', '#8fd4ea'];
 
@@ -20,7 +19,6 @@ export function AppShell() {
   const past = useStore(useGradeStore.temporal, (temporal) => temporal.pastStates.length);
   const future = useStore(useGradeStore.temporal, (temporal) => temporal.futureStates.length);
   const [navOpen, setNavOpen] = useState(false);
-  const [exportOpen, setExportOpen] = useState(false);
   const categories = classId ? categoriesOf(state.nodes, classId) : [];
 
   useEffect(() => {
@@ -110,6 +108,7 @@ export function AppShell() {
               <SideLink to={`/class/${classId}/attendance`} icon={<CalendarCheck size={18} />} label="Attendance" />
               <SideLink to={`/class/${classId}/recitation`} icon={<MessageSquare size={18} />} label="Recitation" />
               <SideLink to={`/class/${classId}/students`} icon={<Users size={18} />} label="Students" />
+              <SideLink to={`/class/${classId}/reports`} icon={<BarChart3 size={18} />} label="Reports" />
               <SideLink to={`/class/${classId}/settings`} icon={<SlidersHorizontal size={18} />} label="Class settings" />
             </>
           ) : (
@@ -142,7 +141,6 @@ export function AppShell() {
           <Button aria-label="Undo" disabled={!past} onClick={() => void state.undo()}><Undo2 size={16} /> Undo</Button>
           <Button aria-label="Redo" disabled={!future} onClick={() => void state.redo()}><Redo2 size={16} /> Redo</Button>
           <DarkModeToggle compact />
-          <Button variant="primary" disabled={!state.classRecord} onClick={() => setExportOpen(true)}>Export</Button>
         </header>
         <main className="min-h-0 flex-1 overflow-auto">
           <Outlet />
@@ -164,7 +162,6 @@ export function AppShell() {
           </div>
         </div>
       ) : null}
-      <ExportModal open={exportOpen} onClose={() => setExportOpen(false)} />
     </div>
   );
 }

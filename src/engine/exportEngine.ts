@@ -623,21 +623,34 @@ function placeLogos(sheet: ExcelJS.Worksheet, logos: ExportLogos, width: number,
 
 function writeSignatories(sheet: ExcelJS.Worksheet, bundle: ExportBundle, startRow: number, span: number): number {
   const people = printedSignatories(bundle);
-  const perRow = Math.max(1, Math.floor(span / 2));
-  people.forEach((person, index) => {
-    const column = 1 + (index % perRow) * 2;
-    const row = startRow + Math.floor(index / perRow) * 3;
-    sheet.getRow(row).height = 18;
-    const name = sheet.getCell(row, column);
-    name.value = person.name || ' ';
-    styleCell(name, { bold: true, align: 'center' });
-    name.border = { ...grid, top: { style: 'medium', color: { argb: 'FF1C1915' } } };
-    const role = sheet.getCell(row + 1, column);
-    role.value = person.role || 'Signatory';
-    styleCell(role, { size: 10, align: 'center', color: '5C564C' });
-    sheet.getColumn(column).width = Math.max(sheet.getColumn(column).width ?? 14, 24);
-  });
-  return startRow + Math.ceil(people.length / perRow) * 3;
+  const perRow = Math.min(people.length, Math.max(1, Math.floor(span / 2)));
+  let row = startRow;
+  for (let offset = 0; offset < people.length; offset += perRow) {
+    const group = people.slice(offset, offset + perRow);
+    const width = Math.floor(span / group.length);
+    const pad = Math.floor((span - width * group.length) / 2);
+    group.forEach((person, index) => {
+      const start = 1 + pad + index * width;
+      const end = start + width - 1;
+      const line = sheet.getRow(row);
+      line.height = 12;
+      for (let column = start; column <= end; column += 1) {
+        line.getCell(column).border = { bottom: { style: 'medium', color: { argb: 'FF1C1915' } } };
+      }
+      sheet.mergeCells(row + 1, start, row + 1, end);
+      const name = sheet.getCell(row + 1, start);
+      name.value = person.name || ' ';
+      styleCell(name, { bold: true, align: 'center' });
+      name.border = {};
+      sheet.mergeCells(row + 2, start, row + 2, end);
+      const role = sheet.getCell(row + 2, start);
+      role.value = person.role || 'Signatory';
+      styleCell(role, { size: 10, align: 'center', color: '5C564C' });
+      role.border = {};
+    });
+    row += 3;
+  }
+  return row;
 }
 
 function setWidths(sheet: ExcelJS.Worksheet, widths: number[]) {
@@ -1139,18 +1152,21 @@ function drawTitlePage(doc: jsPDF, bundles: ExportBundle[], theme: Theme, logos:
 
 function drawSignatories(doc: jsPDF, bundle: ExportBundle, y: number): number {
   const people = printedSignatories(bundle);
-  const gap = Math.min(190, (doc.internal.pageSize.getWidth() - 56) / people.length);
+  const pageWidth = doc.internal.pageSize.getWidth();
+  const slot = (pageWidth - 96) / people.length;
+  const lineWidth = Math.min(160, slot - 20);
   people.forEach((person, index) => {
-    const x = 36 + index * gap;
+    const center = 48 + slot * index + slot / 2;
+    const x = center - lineWidth / 2;
     doc.setDrawColor(28, 25, 21);
-    doc.line(x, y, x + Math.min(150, gap - 16), y);
+    doc.line(x, y, x + lineWidth, y);
     doc.setFont(PDF_FONT, 'bold');
     doc.setFontSize(10);
     doc.setTextColor(28, 25, 21);
-    doc.text(person.name || ' ', x, y + 14);
+    doc.text(person.name || ' ', center, y + 14, { align: 'center' });
     doc.setFont(PDF_FONT, 'italic');
     doc.setFontSize(9);
-    doc.text(person.role || 'Signatory', x, y + 26);
+    doc.text(person.role || 'Signatory', center, y + 26, { align: 'center' });
   });
   return y + 36;
 }

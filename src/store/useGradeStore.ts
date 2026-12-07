@@ -285,6 +285,7 @@ interface GradeState extends ReferenceData {
   redo: () => Promise<void>;
   downloadBackup: () => Promise<void>;
   restoreBackup: () => Promise<void>;
+  prepareExport: (options: { scope: 'term' | 'year'; format: 'xlsx' | 'pdf' | 'csv'; theme: ThemeName; report?: ExportReport; includeNotes?: boolean; paper?: ExportPaper }) => Promise<{ filename: string; bytes: Uint8Array; mime: string } | null>;
   exportGrades: (options: { scope: 'term' | 'year'; format: 'xlsx' | 'pdf' | 'csv'; theme: ThemeName; report?: ExportReport; includeNotes?: boolean; paper?: ExportPaper }) => Promise<boolean>;
 }
 
@@ -1865,9 +1866,9 @@ export const useGradeStore = create<GradeState>()(
         pauseAndClear(() => set({ ...reference, ...clearClass() }));
         flash('Backup restored.');
       },
-      exportGrades: async (options) => {
+      prepareExport: async (options) => {
         const state = get();
-        if (!state.activeClassId || !state.classRecord || !state.term || !state.year) return false;
+        if (!state.activeClassId || !state.classRecord || !state.term || !state.year) return null;
         const ids = options.scope === 'year' ? await siblingClassIds(state.activeClassId) : [state.activeClassId];
         const bundles: ExportBundle[] = [];
         const report = options.report ?? 'sheet';
@@ -1909,6 +1910,11 @@ export const useGradeStore = create<GradeState>()(
           paper: options.paper,
           logos: { left: get().logoLeft, right: get().logoRight },
         });
+        return file;
+      },
+      exportGrades: async (options) => {
+        const file = await get().prepareExport(options);
+        if (!file) return false;
         const extension = options.format === 'pdf' ? 'pdf' : options.format === 'csv' ? 'csv' : 'xlsx';
         return saveBytes(file.filename, file.bytes, file.mime, extension);
       },
